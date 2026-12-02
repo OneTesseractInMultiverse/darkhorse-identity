@@ -323,13 +323,21 @@ if (args.includes("ps")) {
   }
 });
 
-test("restore proof returns only the operation bound to the staged digest and a successful native verification", async (t) => {
-  const { verifyRecoveryArchive } =
+test("restore binds the deployment and original signed proof to the verified archive digest", async (t) => {
+  const { verifyRecoveryAdmission } =
     await import("../../lib/deployment-recovery.mjs");
   const { stack } = await recoveryMake(t);
   const digest = "a".repeat(64);
   const operation = "1b009993-8434-412f-a5a7-8607d824aa20";
-  const raw = JSON.stringify({ operation, archive_sha256: digest }) + "\n";
+  const binding = {
+    deployment: "36bbbafc-04e7-4304-8e31-ce9e03d5e100",
+    issuer: origin,
+    operation,
+    archive_sha256: digest,
+  };
+  const raw =
+    JSON.stringify({ action: "darkhorse.recovery.begin.v1", ...binding }) +
+    "\n";
   await writeFile("request.json", raw);
   await writeFile("signature.bin", Buffer.alloc(64, 7));
   await writeFile(
@@ -355,7 +363,7 @@ process.exitCode = Number(process.env.EXIT_CODE);
     data: { verified: true },
   });
   const verify = (hash, reply = ack, code = 0, imageOverride = "") =>
-    verifyRecoveryArchive(
+    verifyRecoveryAdmission(
       {
         ...stack,
         env: {
@@ -375,11 +383,21 @@ process.exitCode = Number(process.env.EXIT_CODE);
         signature: "signature.bin",
       },
     );
-  assert.deepEqual(await verify(digest), { operation, archive_sha256: digest });
-  assert.deepEqual(await verify(digest, ack, 0, "sha256:" + "f".repeat(64)), {
-    operation,
-    archive_sha256: digest,
-  });
+  const envelope =
+    JSON.stringify({
+      request: raw,
+      signature: Buffer.alloc(64, 7).toString("base64"),
+      archive_sha256: digest,
+    }) + "\n";
+  const expected = {
+    ...binding,
+    proof_sha256: createHash("sha256").update(envelope).digest("hex"),
+  };
+  assert.deepEqual(await verify(digest), expected);
+  assert.deepEqual(
+    await verify(digest, ack, 0, "sha256:" + "f".repeat(64)),
+    expected,
+  );
   await assert.rejects(verify(digest, ack, 0, "darkhorse:local"), /immutable/);
   for (const [hash, reply, code] of [
     ["b".repeat(64), ack, 0],

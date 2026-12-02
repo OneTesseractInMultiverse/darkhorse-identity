@@ -1,0 +1,232 @@
+import assert from "node:assert/strict";
+import {
+  chmod,
+  link,
+  lstat,
+  mkdir,
+  mkdtempDisposable,
+  readFile,
+  readdir,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import {
+  publishRestoreRecord,
+  requireNoRestoreRecord,
+  verifyRestoreRecord,
+} from "../../lib/deployment-restore-record.mjs";
+
+const identity = {
+  deployment: "e8b131ed-7aff-437d-b9d1-cb6fbf9a7520",
+  issuer: "https://auth.example:8443",
+  operation: "5a28ad25-6c31-4a5e-bc4c-3760204bafce",
+  archive_sha256: "ab".repeat(32),
+  proof_sha256: "cd".repeat(32),
+  system_identifier: "18446744073709551615",
+  database_oid: "4294967295",
+};
+const fileName = `restore-complete-${identity.operation}.json`;
+
+function fixture() {
+  return mkdtempDisposable(join(tmpdir(), "darkhorse-restore-record-"));
+}
+
+test("publication binds each verified field and persists one private read-only host record", async () => {
+  await using temp = await fixture();
+  const stack = { directory: temp.path };
+  const path = join(temp.path, fileName);
+  await requireNoRestoreRecord(stack, identity.operation);
+  await assert.rejects(verifyRestoreRecord(stack, identity), /missing/i);
+  await publishRestoreRecord(stack, identity);
+  assert.deepEqual(await readdir(temp.path), [fileName]);
+  const info = await lstat(path);
+  assert.ok(info.isFile());
+  assert.equal(info.uid, process.getuid());
+  assert.equal(info.mode & 0o7777, 0o400);
+  assert.equal(info.nlink, 1);
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
+    version: 1,
+    ...identity,
+  });
+  await verifyRestoreRecord(
+    stack,
+    Object.fromEntries(Object.entries(identity).reverse()),
+  );
+  for (const [field, value] of Object.entries({
+    deployment: identity.operation,
+    issuer: "https://foreign.example",
+    operation: identity.deployment,
+    archive_sha256: "00".repeat(32),
+    proof_sha256: "11".repeat(32),
+    system_identifier: "18446744073709551614",
+    database_oid: "4294967294",
+  })) {
+    await assert.rejects(
+      verifyRestoreRecord(stack, { ...identity, [field]: value }),
+    );
+  }
+  await assert.rejects(requireNoRestoreRecord(stack, identity.operation));
+  await assert.rejects(
+    publishRestoreRecord(stack, { ...identity, database_oid: "1" }),
+  );
+  await verifyRestoreRecord(stack, identity);
+});
+
+test("concurrent publication cannot replace the winning identity", async () => {
+  await using temp = await fixture();
+  const stack = { directory: temp.path };
+  const candidates = [identity, { ...identity, database_oid: "1" }];
+  const results = await Promise.allSettled(
+    candidates.map((value) => publishRestoreRecord(stack, value)),
+  );
+  assert.equal(
+    results.filter((result) => result.status === "fulfilled").length,
+    1,
+  );
+  const winner = results.findIndex((result) => result.status === "fulfilled");
+  await verifyRestoreRecord(stack, candidates[winner]);
+  await assert.rejects(verifyRestoreRecord(stack, candidates[1 - winner]));
+  assert.deepEqual(await readdir(temp.path), [fileName]);
+});
+
+test("invalid identities cannot create a record or leak rejected field values", async () => {
+  await using temp = await fixture();
+  const stack = { directory: temp.path };
+  for (const [field, value] of [
+    ["deployment", identity.deployment.toUpperCase()],
+    ["operation", "../escape"],
+    ["operation", identity.operation.replace("-4a5e-", "-5a5e-")],
+    ["issuer", "http://auth.example"],
+    ["issuer", "https://auth.example:0"],
+    ["issuer", "https://do-not-disclose:password@auth.example"],
+    ["issuer", "https://auth.example?do-not-disclose"],
+    ["issuer", "https://" + "x".repeat(4096)],
+    ["archive_sha256", identity.archive_sha256.toUpperCase()],
+    ["proof_sha256", identity.proof_sha256 + "\n"],
+    ["system_identifier", "18446744073709551616"],
+    ["system_identifier", "0"],
+    ["system_identifier", "01"],
+    ["database_oid", "4294967296"],
+    ["database_oid", "0"],
+    ["database_oid", "1e2"],
+    ["database_oid", 42],
+    ["unknown", "do-not-disclose"],
+  ]) {
+    const bad = { ...identity, [field]: value };
+    await assert.rejects(publishRestoreRecord(stack, bad), (error) => {
+      assert.doesNotMatch(error.message, /do-not-disclose/);
+      return true;
+    });
+  }
+  const { proof_sha256, ...incomplete } = identity;
+  await assert.rejects(publishRestoreRecord(stack, incomplete));
+  await assert.rejects(requireNoRestoreRecord(stack, "../escape"));
+  assert.deepEqual(await readdir(temp.path), []);
+});
+
+test("malformed, incomplete, duplicated and oversized record bytes fail closed", async () => {
+  await using temp = await fixture();
+  const stack = { directory: temp.path };
+  const path = join(temp.path, fileName);
+  await publishRestoreRecord(stack, identity);
+  const valid = await readFile(path, "utf8");
+  for (const bytes of [
+    "",
+    valid.slice(0, -3),
+    valid.replace('"version":1', '"version":2'),
+    valid.replace('"version":1', '"version":0,"version":1'),
+    valid.replace('"version":1', '"secret":"do-not-disclose","version":1'),
+    valid + " ".repeat(65536),
+  ]) {
+    await unlink(path);
+    await writeFile(path, bytes, { mode: 0o400, flag: "wx" });
+    await assert.rejects(verifyRestoreRecord(stack, identity), (error) => {
+      assert.doesNotMatch(error.message, /do-not-disclose/);
+      return true;
+    });
+    await assert.rejects(requireNoRestoreRecord(stack, identity.operation));
+    await assert.rejects(publishRestoreRecord(stack, identity));
+    assert.equal(await readFile(path, "utf8"), bytes);
+  }
+});
+
+test("record access rejects unsafe permissions, directories and additional links", async () => {
+  await using temp = await fixture();
+  const stack = { directory: temp.path };
+  const path = join(temp.path, fileName);
+  const alias = join(temp.path, "alias");
+  await publishRestoreRecord(stack, identity);
+  for (const mode of [0o444, 0o600, 0o640]) {
+    await chmod(path, mode);
+    await assert.rejects(verifyRestoreRecord(stack, identity));
+  }
+  await chmod(path, 0o400);
+  await link(path, alias);
+  await assert.rejects(verifyRestoreRecord(stack, identity));
+  await unlink(path);
+  await symlink(alias, path);
+  await assert.rejects(verifyRestoreRecord(stack, identity));
+  await assert.rejects(requireNoRestoreRecord(stack, identity.operation));
+  await assert.rejects(publishRestoreRecord(stack, identity));
+  await unlink(path);
+  await unlink(alias);
+  await symlink(alias, path);
+  await assert.rejects(requireNoRestoreRecord(stack, identity.operation));
+  await assert.rejects(publishRestoreRecord(stack, identity));
+  await unlink(path);
+  await mkdir(path, { mode: 0o700 });
+  await assert.rejects(verifyRestoreRecord(stack, identity));
+});
+
+test("an interrupted staging file never attests the restore or admits a retry", async () => {
+  await using temp = await fixture();
+  const stack = { directory: temp.path };
+  const pending = join(temp.path, fileName + ".pending");
+  const complete = join(temp.path, fileName);
+  await writeFile(pending, JSON.stringify({ version: 1, ...identity }) + "\n", {
+    flag: "wx",
+    mode: 0o400,
+  });
+  for (const linked of [false, true]) {
+    if (linked) await link(pending, complete);
+    await assert.rejects(verifyRestoreRecord(stack, identity));
+    await assert.rejects(requireNoRestoreRecord(stack, identity.operation));
+    await assert.rejects(publishRestoreRecord(stack, identity));
+  }
+});
+
+test("a separate pending entry invalidates an otherwise complete record", async () => {
+  await using temp = await fixture();
+  const stack = { directory: temp.path };
+  const pending = join(temp.path, fileName + ".pending");
+  await publishRestoreRecord(stack, identity);
+  await writeFile(pending, "", { mode: 0o600, flag: "wx" });
+  await assert.rejects(verifyRestoreRecord(stack, identity));
+  assert.equal((await lstat(pending)).size, 0);
+});
+
+test("all operations require an owner-only stack directory and refuse a symlink to it", async () => {
+  await using temp = await fixture();
+  const directory = join(temp.path, "stack");
+  const alias = join(temp.path, "link");
+  await mkdir(directory, { mode: 0o700 });
+  await symlink(directory, alias);
+  await publishRestoreRecord({ directory }, identity);
+  for (const unsafe of [alias, alias + "/", directory]) {
+    if (unsafe === directory) await chmod(directory, 0o755);
+    await assert.rejects(verifyRestoreRecord({ directory: unsafe }, identity));
+    await assert.rejects(
+      requireNoRestoreRecord({ directory: unsafe }, identity.deployment),
+    );
+    await assert.rejects(
+      publishRestoreRecord(
+        { directory: unsafe },
+        { ...identity, operation: identity.deployment },
+      ),
+    );
+  }
+});

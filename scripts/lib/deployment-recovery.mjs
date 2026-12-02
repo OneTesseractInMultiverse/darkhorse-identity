@@ -244,15 +244,29 @@ async function recoveryProof(request, signature, digest) {
   const detached = await smallFile(signature, 64);
   if (detached.length !== 64)
     throw new Error("Expected a raw 64-byte detached Ed25519 signature.");
+  let binding;
+  try {
+    binding = JSON.parse(signed);
+  } catch {
+    throw new Error("Invalid recovery request.");
+  }
+  // Inspection has no archive input. The native verifier authenticates the
+  // claimed digest against the independent quarantine receipt before use.
+  const archiveSha256 = digest ?? binding?.archive_sha256;
+  if (
+    typeof archiveSha256 !== "string" ||
+    !/^[a-f0-9]{64}$/.test(archiveSha256)
+  )
+    throw new Error("Invalid recovery archive digest.");
   const input =
     JSON.stringify({
       request: signed,
       signature: detached.toString("base64"),
-      archive_sha256: digest,
+      archive_sha256: archiveSha256,
     }) + "\n";
   if (Buffer.byteLength(input) > 16384)
     throw new Error("Recovery input exceeds 16 KiB.");
-  return { signed, input };
+  return { binding, input, archiveSha256 };
 }
 
 function recoveryCommand(stack, args, input, options) {
@@ -289,7 +303,7 @@ export async function beginRecovery(
   );
 }
 
-export async function verifyRecoveryArchive(
+export async function verifyRecoveryAdmission(
   stack,
   { archiveSha256, request, signature },
   options = {},
@@ -308,6 +322,7 @@ export async function verifyRecoveryArchive(
       ...options,
       env: { ...stack.env, DARKHORSE_STACK_VERIFY_IMAGE: image },
       capture: true,
+      acceptFailure: true,
     },
   );
   if (result.code !== 0)
@@ -320,8 +335,14 @@ export async function verifyRecoveryArchive(
   )
     throw new Error("Missing verified quarantine receipt.");
   // Use the exact signed bytes accepted by the native process. The request file can change after verification.
-  const { operation, archive_sha256 } = JSON.parse(proof.signed);
-  if (!uuidV4.test(operation) || archive_sha256 !== archiveSha256)
+  const { deployment, issuer, operation, archive_sha256 } = proof.binding;
+  if (
+    !uuidV4.test(deployment) ||
+    issuer !== stack.settings.origin ||
+    !uuidV4.test(operation) ||
+    archive_sha256 !== proof.archiveSha256
+  )
     throw new Error("Invalid verified recovery operation.");
-  return { operation, archive_sha256 };
+  const proof_sha256 = createHash("sha256").update(proof.input).digest("hex");
+  return { deployment, issuer, operation, archive_sha256, proof_sha256 };
 }

@@ -1,5 +1,8 @@
 import { resolve } from "node:path";
-import { restoreQuarantinedArchive } from "./lib/deployment-recovery-restore.mjs";
+import {
+  inspectQuarantinedRestore,
+  restoreQuarantinedArchive,
+} from "./lib/deployment-recovery-restore.mjs";
 import { setupStack, loadStack } from "./lib/deployment-state.mjs";
 import {
   beginRecovery,
@@ -28,6 +31,7 @@ async function main() {
       "recovery-request",
       "recovery-begin",
       "recovery-restore",
+      "recovery-inspect",
     ].includes(mode)
   ) {
     if (name !== undefined)
@@ -35,8 +39,9 @@ async function main() {
         "Select the stack and recovery input files via the environment.",
       );
     const selected = process.env.STACK ?? "local";
-    const signal =
-      mode === "recovery-restore" ? interruption().signal : undefined;
+    const signal = ["recovery-restore", "recovery-inspect"].includes(mode)
+      ? interruption().signal
+      : undefined;
     await withStackOperation(selected, mode, async () => {
       const stack = await loadStack(selected);
       if (mode === "recovery-enroll") {
@@ -56,7 +61,14 @@ async function main() {
           signature: process.env.RECOVERY_SIGNATURE,
         };
         if (mode === "recovery-begin") await beginRecovery(stack, files);
-        else {
+        else if (mode === "recovery-inspect") {
+          const database = await inspectQuarantinedRestore(
+            { ...stack, signal },
+            files,
+            { signal },
+          );
+          console.log(`Verified sealed quarantine database ${database}.`);
+        } else {
           const database = await restoreQuarantinedArchive(
             { ...stack, signal },
             files,

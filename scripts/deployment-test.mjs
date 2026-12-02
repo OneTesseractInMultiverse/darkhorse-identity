@@ -29,7 +29,11 @@ import {
   assertQuarantinedLogoutHistory,
 } from "./lib/logout-restore-fixture.mjs";
 import { requireQuarantine } from "./lib/restore-quarantine-fixture.mjs";
-import { qualifyRestore, restoreProbe } from "./lib/recovery-test-restore.mjs";
+import {
+  checkReplacedRestore,
+  qualifyRestore,
+  restoreProbe,
+} from "./lib/recovery-test-restore.mjs";
 import {
   admitRecoveryFixture,
   checkServingRecoveryLock,
@@ -913,8 +917,9 @@ async function archive(recovery) {
       await readLogoutSnapshot(compose, stack, selected),
     );
   }
+  await checkReplacedRestore(stack, admission, database, query);
   console.log(
-    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import and managed quarantine restore with lifecycle/audit/logout history passed.",
+    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import, restored lifecycle/audit/logout history, sealed restore inspection and same-name replacement rejection passed.",
   );
 }
 

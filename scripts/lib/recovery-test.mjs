@@ -305,6 +305,23 @@ export async function admitRecoveryFixture(
     make(stack, "stack-recovery-begin", { ...paths, ...overrides });
   const restore = (overrides) =>
     make(stack, "stack-recovery-restore", { ...paths, ...overrides });
+  const inspect = () =>
+    make(stack, "stack-recovery-inspect", {
+      RECOVERY_ARCHIVE: undefined,
+      RECOVERY_REQUEST: paths.RECOVERY_REQUEST,
+      RECOVERY_SIGNATURE: paths.RECOVERY_SIGNATURE,
+    });
+  async function checkInspectionSignature() {
+    await prepare(text, fixture.other);
+    try {
+      const result = await inspect();
+      assert.notEqual(result.code, 0, "inspection must verify the signer");
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, /Recovery receipt verification failed\./);
+    } finally {
+      await prepare(text);
+    }
+  }
   async function denyRestore(label, overrides) {
     assert.notEqual((await restore(overrides)).code, 0, label);
     await assertNoRecoveryObjects(query);
@@ -410,5 +427,11 @@ export async function admitRecoveryFixture(
     await unlink(alteredPath);
   }
   await prepare(text);
-  return { operation: value.operation, restore, checkReceipt };
+  return {
+    operation: value.operation,
+    restore,
+    inspect,
+    checkInspectionSignature,
+    checkReceipt,
+  };
 }

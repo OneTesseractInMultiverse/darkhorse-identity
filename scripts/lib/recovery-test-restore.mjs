@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { lstat, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { compose } from "./deployment-operations.mjs";
+import { checkQuarantinedStarts } from "./recovery-test-serving.mjs";
 import {
   assertQuarantineConnectionsDenied,
   requireQuarantine,
@@ -56,7 +59,26 @@ async function assertRestrictedRoles(query, database, owner, closed) {
     );
 }
 
-async function interruptImport(stack, restore, query, database, owner) {
+async function checkOwnerPrivilegeDrift(query, database, owner, inspect) {
+  // The fixture has already verified that this object-owner role has no login.
+  for (const privilege of ["CONNECT", "CREATE"]) {
+    try {
+      await query(`GRANT ${privilege} ON DATABASE ${database} TO ${owner}`);
+      const drift = await inspect();
+      assert.notEqual(
+        drift.code,
+        0,
+        `unexpected owner ${privilege} must deny inspection`,
+      );
+      assert.equal(drift.stdout, "");
+      assert.match(drift.stderr, /Cannot confirm sealed restore identity for /);
+    } finally {
+      await query(`REVOKE ${privilege} ON DATABASE ${database} FROM ${owner}`);
+    }
+  }
+}
+
+async function interruptImport(stack, restore, query, database, owner, record) {
   const filter = `datname='${database}' AND usename='${database}' AND state='active'
     AND wait_event='PgSleep' AND query LIKE 'COPY %restore_qualification_probe%FROM stdin%'`;
   let ended = false;
@@ -79,6 +101,7 @@ async function interruptImport(stack, restore, query, database, owner) {
       /^[1-9][0-9]{0,9}$/,
       "waiting import must be visible in its restricted session",
     );
+    await assert.rejects(lstat(record), { code: "ENOENT" });
     await assertQuarantineConnectionsDenied(compose, stack, database);
     await assertRestrictedRoles(query, database, owner, false);
     assert.equal(
@@ -92,20 +115,34 @@ async function interruptImport(stack, restore, query, database, owner) {
     response = await pending;
   }
   assert.notEqual(response.code, 0, "operator must report incomplete import");
+  assert.match(response.stderr, /Quarantine import failed\./);
 }
 
 export async function qualifyRestore(
   stack,
-  { operation, restore, checkReceipt },
+  { operation, restore, inspect, checkInspectionSignature, checkReceipt },
   query,
 ) {
   const compact = operation.replaceAll("-", "");
   const database = `dh_recovery_${compact}`;
   requireQuarantine(database);
   const owner = `dh_restore_${compact}`;
+  const record = join(stack.directory, `restore-complete-${operation}.json`);
+  const source = `SELECT d.oid, marker FROM pg_database d, public.restore_qualification_probe
+    WHERE d.datname='darkhorse'`;
   assert.match(stack.settings.name, /^verify-[0-9a-f]{12}$/);
   await assertNoRecoveryObjects(query);
-  await interruptImport(stack, restore, query, database, owner);
+  const original = await query(source);
+  assert.match(original, /^[1-9][0-9]*\|1$/);
+  await interruptImport(stack, restore, query, database, owner, record);
+  await assert.rejects(lstat(record), { code: "ENOENT" });
+  const incomplete = await inspect();
+  assert.notEqual(incomplete.code, 0);
+  assert.equal(incomplete.stdout, "");
+  assert.match(
+    incomplete.stderr,
+    /Missing protected restore completion record\./,
+  );
   await checkReceipt();
   await assertRestrictedRoles(query, database, owner, true);
   await assertQuarantineConnectionsDenied(compose, stack, database);
@@ -158,6 +195,26 @@ export async function qualifyRestore(
   assert.notEqual(restoredOid, failedOid);
   const marker = "SELECT marker FROM public.restore_qualification_probe";
   assert.equal(await query(marker, database), "1");
+  const info = await lstat(record);
+  assert.ok(info.isFile());
+  assert.equal(info.nlink, 1);
+  assert.equal(info.uid, process.geteuid());
+  assert.equal(info.mode & 0o7777, 0o400);
+  await checkInspectionSignature();
+  const inspected = await inspect();
+  assert.equal(inspected.code, 0, "fresh process must verify sealed restore");
+  assert.equal(
+    inspected.stdout,
+    `Verified sealed quarantine database ${database}.\n`,
+  );
+  await checkOwnerPrivilegeDrift(query, database, owner, inspect);
+  const resealed = await inspect();
+  assert.equal(
+    resealed.code,
+    0,
+    "inspection must recover after revoking the fixture grants",
+  );
+  assert.equal(resealed.stdout, inspected.stdout);
   assert.notEqual(
     (await restore()).code,
     0,
@@ -169,6 +226,54 @@ export async function qualifyRestore(
     "duplicate restore cannot replace the target",
   );
   assert.equal(await query(marker, database), "1");
+  assert.equal(
+    await query(source),
+    original,
+    "source database and row survived recovery",
+  );
   await checkReceipt();
   return database;
+}
+
+export async function checkReplacedRestore(
+  stack,
+  { operation, inspect, checkReceipt },
+  database,
+  query,
+) {
+  assert.match(stack.settings.name, /^verify-[0-9a-f]{12}$/);
+  requireQuarantine(database);
+  assert.equal(database, `dh_recovery_${operation.replaceAll("-", "")}`);
+  const record = join(stack.directory, `restore-complete-${operation}.json`);
+  const completion = await readFile(record);
+  const identity = (name) =>
+    query(`SELECT oid FROM pg_database WHERE datname='${name}'`);
+  const originalOid = await identity(database);
+  assert.match(originalOid, /^[1-9][0-9]*$/);
+  const saved = `${database}_original`;
+  // Keep the restored rows. The fixture's named PostgreSQL volume owns both
+  // databases and is removed by the normal Compose qualification teardown.
+  await query(`ALTER DATABASE ${database} RENAME TO ${saved}`);
+  await query(`CREATE DATABASE ${database} OWNER postgres TEMPLATE template0 ALLOW_CONNECTIONS false;
+    REVOKE ALL ON DATABASE ${database} FROM PUBLIC;
+    ALTER DATABASE ${database} ALLOW_CONNECTIONS true;`);
+  const replacementOid = await identity(database);
+  assert.match(replacementOid, /^[1-9][0-9]*$/);
+  assert.notEqual(replacementOid, originalOid);
+  await assertQuarantineConnectionsDenied(compose, stack, database);
+  const replaced = await inspect();
+  assert.notEqual(replaced.code, 0);
+  assert.equal(replaced.stdout, "");
+  assert.match(
+    replaced.stderr,
+    /Restore completion record does not match the verified identity\./,
+  );
+  assert.equal(await identity(database), replacementOid);
+  assert.equal(await identity(saved), originalOid);
+  assert.ok(
+    (await readFile(record)).equals(completion),
+    "inspection preserved the completion record",
+  );
+  await checkReceipt();
+  await checkQuarantinedStarts(stack);
 }

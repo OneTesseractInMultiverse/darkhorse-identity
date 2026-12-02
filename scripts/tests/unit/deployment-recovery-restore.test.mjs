@@ -64,6 +64,10 @@ if (args.includes("ps")) {
   if (role === "postgres") {
     const sql = fs.readFileSync(0, "utf8");
     log({step: "admin", db, sql, args});
+    if (sql.includes("pg_control_system()")) {
+      const reserved = sql.includes("NOT d.datallowconn");
+      console.log("7612854401171067931|" + (!reserved && scenario === "replaced" ? "16391" : "16390"));
+    }
     if (scenario === "cancel-activation" && sql.includes(" LOGIN;")) {
       log({step: "activating"});
       const until = Date.now() + 5000;
@@ -111,6 +115,14 @@ if (args.includes("ps")) {
   return {
     async restore() {
       return restoreQuarantinedArchive(stack, paths, { signal });
+    },
+    async inspect() {
+      const { inspectQuarantinedRestore } =
+        await import("../../lib/deployment-recovery-restore.mjs");
+      return inspectQuarantinedRestore(stack, {
+        request: paths.request,
+        signature: paths.signature,
+      });
     },
     async calls() {
       return (await readFile(log, "utf8"))
@@ -213,8 +225,35 @@ test("restore uses the verified anonymous bytes and a per-operation unprivileged
     new RegExp("GRANT CREATE ON DATABASE " + database + " TO " + owner),
   );
   assert.match(
-    calls.at(-1).sql,
+    calls[i + 1].sql,
     new RegExp("ALTER ROLE " + database + " NOLOGIN"),
+  );
+  const record = join(f.dir, `restore-complete-${operation}.json`);
+  assert.ok(await readFile(record, "utf8"));
+  assert.equal(await f.inspect(), database);
+  await writeFile(f.paths.signature, Buffer.alloc(64, 1));
+  await assert.rejects(f.inspect(), /completion record/i);
+  await writeFile(f.paths.signature, Buffer.alloc(64));
+  await rm(record);
+  await assert.rejects(f.inspect(), /missing.*completion record/i);
+});
+
+test("a target replaced between reservation and import closure has no completion record", async (t) => {
+  const f = await fixture(t, "replaced");
+  await assert.rejects(f.restore(), /identity changed/i);
+  assert.equal(
+    (await readdir(f.dir)).some((name) => name.startsWith("restore-complete-")),
+    false,
+  );
+});
+
+test("prior completion evidence prevents a second creation attempt", async (t) => {
+  const f = await fixture(t, "valid");
+  await writeFile(join(f.dir, `restore-complete-${operation}.json`), "earlier");
+  await assert.rejects(f.restore(), /completion record/i);
+  assert.equal(
+    (await f.calls()).some((c) => c.step === "admin"),
+    false,
   );
 });
 

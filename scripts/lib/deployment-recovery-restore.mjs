@@ -4,8 +4,18 @@ import { constants } from "node:fs";
 import { open, statfs, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { compose, stopped } from "./deployment-operations.mjs";
-import { verifyRecoveryArchive } from "./deployment-recovery.mjs";
+import { verifyRecoveryAdmission } from "./deployment-recovery.mjs";
 import { requireRestoreIsolation } from "./deployment-recovery-access.mjs";
+
+import {
+  readReservedRestoreIdentity,
+  readSealedRestoreIdentity,
+} from "./deployment-restore-identity.mjs";
+import {
+  publishRestoreRecord,
+  requireNoRestoreRecord,
+  verifyRestoreRecord,
+} from "./deployment-restore-record.mjs";
 
 const readFlags =
   constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -187,9 +197,86 @@ END $close$;
 ${checkApplicationAccess(database)}`;
 }
 
-// The public deployment command holds the per-stack operation lock throughout.
-// CREATE without IF NOT EXISTS reserves every name. No retry adopts an old
-// database or role, and a failure never drops the target or edits live data.
+function targetNames(operation) {
+  const compact = operation.replaceAll("-", "");
+  return { database: "dh_recovery_" + compact, owner: "dh_restore_" + compact };
+}
+
+async function reserveTarget(stack, database, options) {
+  try {
+    await administrativeSql(
+      stack,
+      "postgres",
+      `CREATE DATABASE ${database} OWNER postgres TEMPLATE template0 ALLOW_CONNECTIONS false;`,
+      options,
+    );
+  } catch {
+    throw new Error(
+      `Cannot create fresh quarantine database ${database}. Inspect the existing target or creation failure before retrying.`,
+    );
+  }
+  return readReservedRestoreIdentity(stack, database, options);
+}
+
+async function prepareTarget(stack, database, owner, options) {
+  try {
+    await administrativeSql(
+      stack,
+      "postgres",
+      prepareRoles(database, owner),
+      options,
+    );
+    await administrativeSql(
+      stack,
+      database,
+      `BEGIN;
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+ALTER SCHEMA public OWNER TO ${owner};
+COMMIT;`,
+      options,
+    );
+  } catch {
+    throw new Error(
+      `Quarantine setup incomplete. Inspect retained database ${database} and its restore roles before retrying.`,
+    );
+  }
+}
+
+async function importAndSeal(stack, database, owner, fd, signal, options) {
+  // Observe the bounded activation and closure even if Docker's client is interrupted.
+  const finishEvenIfCancelled = { ...options, signal: undefined };
+  try {
+    signal?.throwIfAborted();
+    await administrativeSql(
+      stack,
+      "postgres",
+      `ALTER ROLE ${database} LOGIN;`,
+      finishEvenIfCancelled,
+    );
+    signal?.throwIfAborted();
+    await importSnapshot(stack, database, owner, fd, signal);
+  } catch {
+    throw new Error(
+      `Quarantine import failed. Database ${database} is retained for inspection.`,
+    );
+  } finally {
+    try {
+      await administrativeSql(
+        stack,
+        "postgres",
+        closeImport(database, owner),
+        finishEvenIfCancelled,
+      );
+    } catch {
+      throw new Error(
+        `Could not confirm restore login closure for ${database}. Inspect its roles, active sessions and database privileges before retrying.`,
+      );
+    }
+  }
+}
+
+// Caller holds the per-stack operation lock. Errors retain the target and
+// prevent retries from adopting an earlier, potentially incomplete import.
 export async function restoreQuarantinedArchive(
   stack,
   { archive, request, signature },
@@ -202,82 +289,46 @@ export async function restoreQuarantinedArchive(
     archive,
     signal,
     async (fd, archiveSha256) => {
-      const { operation } = await verifyRecoveryArchive(
+      const admission = await verifyRecoveryAdmission(
         stack,
         { request, signature, archiveSha256 },
         options,
       );
-      const compact = operation.replaceAll("-", "");
-      const database = "dh_recovery_" + compact;
-      const owner = "dh_restore_" + compact;
+      const { database, owner } = targetNames(admission.operation);
+      await requireNoRestoreRecord(stack, admission.operation);
       await requireRestoreIsolation(stack, database, options);
-      try {
-        await administrativeSql(
-          stack,
-          "postgres",
-          `CREATE DATABASE ${database} OWNER postgres TEMPLATE template0 ALLOW_CONNECTIONS false;`,
-          options,
-        );
-      } catch {
-        throw new Error(
-          `Cannot create fresh quarantine database ${database}. Inspect the existing target or creation failure before retrying.`,
-        );
-      }
-      try {
-        await administrativeSql(
-          stack,
-          "postgres",
-          prepareRoles(database, owner),
-          options,
-        );
-        await administrativeSql(
-          stack,
-          database,
-          `BEGIN;
-REVOKE ALL ON SCHEMA public FROM PUBLIC;
-ALTER SCHEMA public OWNER TO ${owner};
-COMMIT;`,
-          options,
-        );
-      } catch {
-        throw new Error(
-          `Quarantine setup incomplete. Inspect retained database ${database} and its restore roles before retrying.`,
-        );
-      }
-      const finishEvenIfCancelled = { ...options, signal: undefined };
-      try {
-        signal?.throwIfAborted();
-        // Once issued, observe the bounded ALTER's completion before sealing:
-        // disconnecting the Docker client does not cancel its server-side DDL.
-        await administrativeSql(
-          stack,
-          "postgres",
-          `ALTER ROLE ${database} LOGIN;`,
-          finishEvenIfCancelled,
-        );
-        signal?.throwIfAborted();
-        await importSnapshot(stack, database, owner, fd, signal);
-      } catch {
-        throw new Error(
-          `Quarantine import failed. Database ${database} is retained for inspection.`,
-        );
-      } finally {
-        // The role names are ours only after successful CREATE ROLE. Cleanup
-        // must still run if import was cancelled through the caller's signal.
-        try {
-          await administrativeSql(
-            stack,
-            "postgres",
-            closeImport(database, owner),
-            finishEvenIfCancelled,
-          );
-        } catch {
-          throw new Error(
-            `Could not confirm restore login closure for ${database}. Inspect its roles, active sessions and database privileges before retrying.`,
-          );
-        }
-      }
+      const reserved = await reserveTarget(stack, database, options);
+      await prepareTarget(stack, database, owner, options);
+      await importAndSeal(stack, database, owner, fd, signal, options);
+      const sealed = await readSealedRestoreIdentity(stack, database, options);
+      if (
+        sealed.system_identifier !== reserved.system_identifier ||
+        sealed.database_oid !== reserved.database_oid
+      )
+        throw new Error("Quarantine database identity changed during restore.");
+      signal?.throwIfAborted();
+      await publishRestoreRecord(stack, { ...admission, ...sealed });
       return database;
     },
   );
+}
+
+// Inspection verifies the original admission and the current database seal.
+// It never opens a session on the restored database.
+export async function inspectQuarantinedRestore(
+  stack,
+  { request, signature },
+  options = {},
+) {
+  await stopped(stack);
+  const admission = await verifyRecoveryAdmission(
+    stack,
+    { request, signature },
+    options,
+  );
+  const { database } = targetNames(admission.operation);
+  await requireRestoreIsolation(stack, database, options);
+  const sealed = await readSealedRestoreIdentity(stack, database, options);
+  await verifyRestoreRecord(stack, { ...admission, ...sealed });
+  return database;
 }

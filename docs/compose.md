@@ -260,6 +260,33 @@ restricted login runs `pg_restore` in one transaction. The restored object owner
 has no login and cannot grant connections to the database. Use a dump from a
 trusted source. Its SQL executes with the import role's authority. [PostgreSQL archive restoration](https://www.postgresql.org/docs/18/app-pgrestore.html).
 
+After PostgreSQL commits the import and the launcher seals the import login,
+the launcher checks that the cluster identifier and database OID still match
+the values read when it reserved the target. It writes an owner-only completion
+record named `restore-complete-<operation>.json` in the stack directory,
+outside the database backup and the mounted recovery directory. The record
+binds both identifiers to the deployment, issuer, operation, archive digest and
+exact signed request presented at import. Preserve it alongside the independent
+recovery state.
+
+To check the restore after restarting the operator process, bring up the
+database infrastructure and keep the application and delivery workers stopped.
+Supply the original request and its detached signature.
+
+```sh
+make stack-recovery-inspect STACK=trial \
+  RECOVERY_REQUEST=/trusted/recovery/request.json \
+  RECOVERY_SIGNATURE=/trusted/recovery/request.sig
+```
+
+The command rechecks the signed quarantine receipt, the loaded connection
+rules, the database identity, the privileges of the restore roles and target
+connections. PostgreSQL may run its ordinary autovacuum worker. Any session
+using a restore role prevents verification. Inspection reads the maintenance
+catalogs and the protected host record without rereading the archive. Success
+identifies the sealed target for review. A physical copy of the entire cluster can preserve both identifiers,
+so operators must also establish custody of the host and its storage.
+
 If the restore is interrupted or the final acknowledgement is lost, retain
 the operation UUID, database and roles for inspection. On a hard host failure,
 check the active PostgreSQL sessions and the login flag of the operation-specific
@@ -273,7 +300,11 @@ for that login. Verify the ordinary application roles still lack `CONNECT`. The 
 and its workers remain fenced throughout. Repeating the command
 refuses an existing target. The existence of a database alone cannot establish
 that the import completed. Keep the original archive and external quarantine
-receipt. The API and delivery workers stay offline after a successful import.
+receipt. If inspection finds a valid completion record, it can confirm the
+sealed restore even after a lost terminal acknowledgement. An import made with
+an older launcher has no completion record. Treat that target as unverified
+and retain it for independent review. The API and delivery workers stay offline
+after a successful import.
 
 ### Returning to service
 
