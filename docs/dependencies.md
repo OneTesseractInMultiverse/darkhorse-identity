@@ -220,6 +220,17 @@ unmaintained-package finding.
 
 ## Release advisory review
 
+### December 2, 2026 Rust pinning macros
+
+The Rust workspace locks `pin-project-lite` 0.2.19. Tokio, Hyper, Axum and
+other dependencies use these macros when compiling asynchronous code. Upstream
+yanked the previously locked 0.2.17. Version 0.2.19 rejects incompatible macro
+options and invalid drop implementations that the earlier parser accepted.
+These checks protect the lifetime guarantees callers rely on for pinned
+values. The replacement has the same Rust 1.37 minimum and requires no new
+dependencies. [Upstream release notes](https://github.com/taiki-e/pin-project-lite/releases/tag/v0.2.19)
+and [qualification issue](https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/50).
+
 ### December 1, 2026 console lint dependencies
 
 ESLint now resolves `cross-spawn` 7.1.2 within its declared range. The three
