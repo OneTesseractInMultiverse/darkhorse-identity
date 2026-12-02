@@ -9,6 +9,7 @@ pub enum Decision {
 pub enum Action<'a> {
     Serve,
     Begin(&'a str),
+    Verify(&'a str),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -22,7 +23,9 @@ pub fn decide(
     match (serving_permit, stored_receipt, action) {
         (true, None, Action::Serve) => Ok(Decision::Serve),
         (true, None, Action::Begin(_)) => Ok(Decision::Fence),
-        (false, Some(stored), Action::Begin(requested)) if stored == requested => {
+        (false, Some(stored), Action::Begin(requested) | Action::Verify(requested))
+            if stored == requested =>
+        {
             Ok(Decision::Confirm)
         }
         _ => Err(Denied),

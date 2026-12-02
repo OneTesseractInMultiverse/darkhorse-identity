@@ -1,10 +1,10 @@
-use super::{begin_at, serving_at};
+use super::{LockedRequest, serving_at};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{Value, json};
 use std::{
     fs::{self, DirBuilder, File},
-    os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -41,7 +41,15 @@ impl Fixture {
     }
 
     fn begin(&self, wire: &Value) -> Result<(), &'static str> {
-        begin_at(&self.control, Some(ISSUER), wire.to_string().as_bytes())
+        self.authenticate(wire)?.begin()
+    }
+
+    fn verify(&self, wire: &Value) -> Result<(), &'static str> {
+        self.authenticate(wire)?.verify()
+    }
+
+    fn authenticate(&self, wire: &Value) -> Result<LockedRequest, &'static str> {
+        LockedRequest::read_at(&self.control, Some(ISSUER), wire.to_string().as_bytes())
     }
 
     fn envelope(&self, request: &str) -> Value {
@@ -190,8 +198,64 @@ fn unsigned_mismatched_or_malformed_requests_leave_the_permit_intact() {
     assert!(fixture.begin(&wrong).is_err());
     let mut oversized = fixture.envelope(&request).to_string();
     oversized.push_str(&" ".repeat(16 * 1024));
-    assert!(begin_at(&fixture.control, Some(ISSUER), oversized.as_bytes()).is_err());
+    assert!(LockedRequest::read_at(&fixture.control, Some(ISSUER), oversized.as_bytes()).is_err());
     assert!(fixture.serving().unwrap().is_some());
+}
+
+#[test]
+fn verification_cannot_consume_a_serving_permit_or_create_a_missing_fence() {
+    let fixture = Fixture::new();
+    let wire = fixture.envelope(&request().to_string());
+    let serving = fixture.control.join("serving");
+    let permit = fs::metadata(&serving).unwrap().ino();
+    assert!(fixture.verify(&wire).is_err());
+    assert_eq!(fs::metadata(&serving).unwrap().ino(), permit);
+    assert!(fixture.serving().unwrap().is_some());
+    fs::remove_file(serving).unwrap();
+    assert!(fixture.verify(&wire).is_err());
+    assert_eq!(fs::read_dir(&fixture.control).unwrap().count(), 2);
+    let missing = fixture.base.join("absent");
+    assert!(LockedRequest::read_at(&missing, Some(ISSUER), wire.to_string().as_bytes()).is_err());
+    assert!(!missing.exists());
+}
+
+#[test]
+fn verification_authenticates_each_time_and_confirms_only_the_locked_matching_receipt() {
+    let fixture = Fixture::new();
+    let signed = request().to_string();
+    let wire = fixture.envelope(&signed);
+    // Same on-disk instant as a begin process that died after rename and before directory sync.
+    let receipt = fixture
+        .control
+        .join(format!("quarantine-{OPERATION}-{ARCHIVE}-{FINGERPRINT}"));
+    fs::rename(fixture.control.join("serving"), &receipt).unwrap();
+    let original = fs::metadata(&receipt).unwrap().ino();
+    let lock = File::open(&fixture.control).unwrap();
+    lock.try_lock().unwrap();
+    assert!(fixture.verify(&wire).is_err());
+    drop(lock);
+    fixture.verify(&wire).unwrap();
+    let mut unsigned = wire.clone();
+    unsigned.as_object_mut().unwrap().remove("signature");
+    assert!(fixture.verify(&unsigned).is_err());
+    assert!(
+        fixture
+            .verify(&fixture.envelope(&signed.replace(OPERATION, DEPLOYMENT)))
+            .is_err()
+    );
+    let mut wrong_archive = wire.clone();
+    wrong_archive["archive_sha256"] = Value::from("0".repeat(64));
+    assert!(fixture.verify(&wrong_archive).is_err());
+    let mut forged = wire.clone();
+    forged["signature"] = Value::from(STANDARD.encode([0; 64]));
+    assert!(fixture.verify(&forged).is_err());
+    let serving = fixture.control.join("serving");
+    control_file(&serving, format!("{DEPLOYMENT}\n{ISSUER}\n"));
+    assert!(fixture.verify(&wire).is_err());
+    fs::remove_file(serving).unwrap();
+    fixture.verify(&wire).unwrap();
+    assert_eq!(fs::metadata(receipt).unwrap().ino(), original);
+    assert!(fixture.serving().is_err());
 }
 
 #[test]

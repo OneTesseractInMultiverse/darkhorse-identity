@@ -274,6 +274,9 @@ pub(in crate::operator) fn spanish(english: &str) -> Option<&'static str> {
         "Admit a signed recovery request and keep the deployment offline." => {
             "Autorizar una solicitud de recuperación firmada y mantener el despliegue sin conexión."
         }
+        "Verify the signed request against the existing quarantine receipt." => {
+            "Verificar que la solicitud firmada corresponda al comprobante de cuarentena existente."
+        }
         "Recovery control denies startup." => "El control de recuperación impide el inicio.",
         "Recovery request denied." => "Solicitud de recuperación denegada.",
         "Recovery outcome uncertain." => "El resultado de la recuperación es incierto.",

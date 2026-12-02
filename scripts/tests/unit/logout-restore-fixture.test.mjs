@@ -4,6 +4,7 @@ import {
   readLogoutSnapshot,
   assertQuarantinedLogoutHistory,
 } from "../../lib/logout-restore-fixture.mjs";
+const target = "dh_recovery_77ba0dadd3ce440298eac12d746e4d84";
 
 test("snapshot reader rejects an unassigned database before executing a command", async () => {
   await assert.rejects(
@@ -13,7 +14,7 @@ test("snapshot reader rejects an unassigned database before executing a command"
 });
 
 test("snapshot reads use quiet fail-fast psql and reject corrupt output", async () => {
-  for (const database of ["darkhorse", "quarantine"]) {
+  for (const database of ["darkhorse", target]) {
     let calls = 0;
     const compose = async (stack, args, options) => {
       calls++;
@@ -39,13 +40,18 @@ test("immutable-history probe targets only quarantine and propagates SQL failure
   let calls = 0;
   const compose = async (_stack, args, options) => {
     calls++;
-    assert.equal(args[args.indexOf("-d") + 1], "quarantine");
+    assert.equal(args[args.indexOf("-d") + 1], target);
     assert.equal(options.capture, true);
     throw new Error("source-defined database failure");
   };
   await assert.rejects(
-    assertQuarantinedLogoutHistory(compose, {}),
+    assertQuarantinedLogoutHistory(compose, {}, target),
     /source-defined database failure/,
+  );
+  assert.equal(calls, 1);
+  await assert.rejects(
+    assertQuarantinedLogoutHistory(compose, {}, "darkhorse"),
+    /database rejected/,
   );
   assert.equal(calls, 1);
 });

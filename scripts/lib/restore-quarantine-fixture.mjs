@@ -1,12 +1,14 @@
-// Run from the stopped source database. A failure before COMMIT leaves the
-// new database closed to every connection, including the restore administrator.
-export const createQuarantine = `CREATE DATABASE quarantine WITH TEMPLATE template0 ALLOW_CONNECTIONS false;
-BEGIN;
-REVOKE ALL ON DATABASE quarantine FROM PUBLIC, darkhorse_owner, darkhorse_operator, darkhorse_runtime;
-ALTER DATABASE quarantine ALLOW_CONNECTIONS true;
-COMMIT;`;
+export function requireQuarantine(database) {
+  if (!/^dh_recovery_[0-9a-f]{32}$/.test(database))
+    throw new Error("Quarantine database rejected.");
+}
 
-export async function assertQuarantineConnectionsDenied(compose, stack) {
+export async function assertQuarantineConnectionsDenied(
+  compose,
+  stack,
+  database,
+) {
+  requireQuarantine(database);
   for (const role of [
     "darkhorse_runtime",
     "darkhorse_operator",
@@ -24,22 +26,23 @@ export async function assertQuarantineConnectionsDenied(compose, stack) {
         "-U",
         role,
         "-d",
-        "quarantine",
+        database,
         "-Atc",
         "SELECT 1",
       ],
       { capture: true, acceptFailure: true },
     );
-    requireConnectionDenial(result, role);
+    requireConnectionDenial(result, role, database);
   }
 }
 
-function requireConnectionDenial(result, role) {
+function requireConnectionDenial(result, role, database) {
   if (
     result.code !== 2 ||
-    !/FATAL:\s+permission denied for database "quarantine"$/m.test(
-      result.stderr,
-    )
+    !new RegExp(
+      `FATAL:\\s+permission denied for database "${database}"$`,
+      "m",
+    ).test(result.stderr)
   ) {
     throw new Error(`Expected quarantine CONNECT denial for ${role}.`);
   }

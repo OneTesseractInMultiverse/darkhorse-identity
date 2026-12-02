@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { restoreQuarantinedArchive } from "./lib/deployment-recovery-restore.mjs";
 import { setupStack, loadStack } from "./lib/deployment-state.mjs";
 import {
   beginRecovery,
@@ -17,17 +18,25 @@ import {
   backup,
 } from "./lib/deployment-operations.mjs";
 import { run } from "./lib/command.mjs";
+import { interruption } from "./lib/process.mjs";
 process.chdir(resolve(import.meta.dirname, ".."));
 async function main() {
   const [mode, name, ...args] = process.argv.slice(2);
   if (
-    ["recovery-enroll", "recovery-request", "recovery-begin"].includes(mode)
+    [
+      "recovery-enroll",
+      "recovery-request",
+      "recovery-begin",
+      "recovery-restore",
+    ].includes(mode)
   ) {
     if (name !== undefined)
       throw new Error(
         "Select the stack and recovery input files via the environment.",
       );
     const selected = process.env.STACK ?? "local";
+    const signal =
+      mode === "recovery-restore" ? interruption().signal : undefined;
     await withStackOperation(selected, mode, async () => {
       const stack = await loadStack(selected);
       if (mode === "recovery-enroll") {
@@ -41,11 +50,22 @@ async function main() {
           await makeRecoveryRequest(stack, process.env.RECOVERY_ARCHIVE),
         );
       } else {
-        await beginRecovery(stack, {
+        const files = {
           archive: process.env.RECOVERY_ARCHIVE,
           request: process.env.RECOVERY_REQUEST,
           signature: process.env.RECOVERY_SIGNATURE,
-        });
+        };
+        if (mode === "recovery-begin") await beginRecovery(stack, files);
+        else {
+          const database = await restoreQuarantinedArchive(
+            { ...stack, signal },
+            files,
+            { signal },
+          );
+          console.log(
+            `Archive restored into quarantined database ${database}.`,
+          );
+        }
       }
     });
     return;

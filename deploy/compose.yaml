@@ -245,6 +245,16 @@ services:
         read_only: false
     restart: "no"
 
+  recovery-verify:
+    <<: *server
+    image: ${DARKHORSE_STACK_VERIFY_IMAGE:-${DARKHORSE_STACK_IMAGE}}
+    profiles: [operations]
+    command: ["operator", "recovery", "verify"]
+    environment:
+      DARKHORSE_PUBLIC_ORIGIN: ${DARKHORSE_STACK_ORIGIN}
+    network_mode: none
+    restart: "no"
+
 networks:
   edge: {}
   database: { internal: true }

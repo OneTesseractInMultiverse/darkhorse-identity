@@ -511,14 +511,17 @@ override RECOVERY_PUBLIC_KEY := $(value RECOVERY_PUBLIC_KEY)
 override RECOVERY_ARCHIVE := $(value RECOVERY_ARCHIVE)
 override RECOVERY_REQUEST := $(value RECOVERY_REQUEST)
 override RECOVERY_SIGNATURE := $(value RECOVERY_SIGNATURE)
-export RECOVERY_PUBLIC_KEY RECOVERY_ARCHIVE RECOVERY_REQUEST RECOVERY_SIGNATURE
-.PHONY: stack-recovery-enroll stack-recovery-request stack-recovery-begin
+override RECOVERY_VERIFY_IMAGE := $(value RECOVERY_VERIFY_IMAGE)
+export RECOVERY_PUBLIC_KEY RECOVERY_ARCHIVE RECOVERY_REQUEST RECOVERY_SIGNATURE RECOVERY_VERIFY_IMAGE
+.PHONY: stack-recovery-enroll stack-recovery-request stack-recovery-begin stack-recovery-restore
 stack-recovery-enroll: ## Compose: enroll the independent administrator's Ed25519 PUBLIC KEY PEM (RECOVERY_PUBLIC_KEY)
 	@$(NODE) scripts/deployment.mjs recovery-enroll
 stack-recovery-request: ## Compose: print the exact offline signing request for RECOVERY_ARCHIVE
 	@$(NODE) scripts/deployment.mjs recovery-request
 stack-recovery-begin: ## Compose: begin quarantine with RECOVERY_ARCHIVE, RECOVERY_REQUEST and RECOVERY_SIGNATURE
 	@$(NODE) scripts/deployment.mjs recovery-begin
+stack-recovery-restore: ## Compose: restore the admitted archive into a new quarantined database
+	@$(NODE) scripts/deployment.mjs recovery-restore
 stack-signing-status: ## Compose: inspect signing inventory using an explicit operator container
 	$(NODE) scripts/deployment.mjs operator "$(STACK)" signing-status
 stack-signing-generate: ## Compose: stage a signing key; requires REVISION, preserves publication wait

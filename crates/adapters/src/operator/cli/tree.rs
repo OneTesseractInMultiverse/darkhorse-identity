@@ -76,6 +76,8 @@ pub(super) enum Operator {
 pub(super) enum Recovery {
     /// Admit a signed recovery request and keep the deployment offline.
     Begin,
+    /// Verify the signed request against the existing quarantine receipt.
+    Verify,
 }
 
 #[derive(Args)]

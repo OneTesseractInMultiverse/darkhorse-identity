@@ -55,13 +55,19 @@ export async function stopped(stack) {
   ).stdout.split("\n");
   if (
     running.some((v) =>
-      ["api", "edge", "operator", "migrator", "account", "recovery"].includes(
-        v,
-      ),
+      [
+        "api",
+        "edge",
+        "operator",
+        "migrator",
+        "account",
+        "recovery",
+        "recovery-verify",
+      ].includes(v),
     )
   )
     throw new Error(
-      "Stop the application and finish operator jobs before migration, backup or recovery admission.",
+      "Stop the application and finish operator jobs before migration, backup or recovery.",
     );
 }
 export async function migrate(stack) {

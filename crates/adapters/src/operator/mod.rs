@@ -88,6 +88,14 @@ pub async fn run(command: Command, auth_stdin: bool, locale: Locale) -> Result<O
                 serde_json::json!({"quarantined": true}),
             ))
         }
+        Command::RecoveryVerify => {
+            crate::recovery::verify()?;
+            Ok(Output::localized_message(
+                "Quarantine receipt verified.".to_owned(),
+                "Comprobante de cuarentena verificado.".to_owned(),
+                serde_json::json!({"verified": true}),
+            ))
+        }
         Command::Bootstrap { stdin: false } => {
             cancellation::run(run_bootstrap(false, locale)).await
         }

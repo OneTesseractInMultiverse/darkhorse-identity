@@ -137,7 +137,7 @@ An interrupted process can leave a lock behind. First inspect it with `stack-loc
 
 Backup writes an owner-only directory containing a custom-format logical PostgreSQL dump, the immutable-image manifest, and secret/certificate material. A `RECOVERY.txt` file is written only after those copies succeed. A directory without it is incomplete. The archive contains password verifiers, credential state and private keys: encrypt it before transferring it and enforce restricted storage/access and retention. Backups are not exported into images or Git.
 
-The Compose integration test creates a separate database with connections disabled. In one transaction it removes database privileges granted to `PUBLIC` and the three Darkhorse logins, then enables connections. The restore runs as the PostgreSQL administrator. Before and after importing the dump, the fixture requires PostgreSQL to deny `CONNECT` to the runtime, operator and migration-owner roles. A stopped server or a failed password check cannot satisfy that assertion. [PostgreSQL database creation](https://www.postgresql.org/docs/18/sql-createdatabase.html) and [database privileges](https://www.postgresql.org/docs/18/ddl-priv.html).
+The managed restore creates a separate database with connections disabled. It restricts database privileges before enabling connections. A dedicated import login loads the archive into that database. Before and after importing the dump, the fixture requires PostgreSQL to deny `CONNECT` to the runtime, operator and migration-owner roles. A stopped server or a failed password check cannot satisfy that assertion. [PostgreSQL database creation](https://www.postgresql.org/docs/18/sql-createdatabase.html) and [database privileges](https://www.postgresql.org/docs/18/ddl-priv.html).
 
 The fixture checks table presence and compares before/after row counts for browser sessions, session audits, authorization codes, access and refresh credentials, consents, relying-party session references and token audits. It requires nonzero session, session-audit, relying-party-reference and token-audit rows.
 
@@ -219,6 +219,61 @@ decision. A missing or inconsistent control directory also denies startup. Use a
 local filesystem with working directory locks, atomic renames and directory sync.
 Keep the directory outside archive rotation. Replacing it with an older copy would
 roll back the decision. The host administrator and Docker daemon are trusted.
+
+### Restore the signed archive for inspection
+
+After `stack-recovery-begin` acknowledges quarantine, run the following command
+from the deployment host with the same signed request and detached signature.
+
+```sh
+make stack-recovery-restore STACK=trial RECOVERY_ARCHIVE=/absolute/path/database.dump \
+  RECOVERY_REQUEST=/absolute/path/request.json RECOVERY_SIGNATURE=/absolute/path/request.sig
+```
+
+The deployment operator authorizes the local import by invoking this command.
+The independent signature identifies the only archive admitted to this quarantine.
+On success the command prints the new database name. Its name is
+`dh_recovery_` followed by the operation UUID without hyphens. The restore
+uses an unlinked temporary file on the host to hold the archive while the
+read-only verifier checks its digest against the signed quarantine receipt.
+PostgreSQL then reads those same bytes. The staging filesystem must have at least twice the compressed archive size free.
+Provide separate capacity for the expanded PostgreSQL database, indexes and WAL.
+This command accepts archives up to 8 GiB.
+
+The import login can connect over a Unix socket to its namesake database.
+The verifier checks the signature without network access. Before creating the
+database, the launcher probes the active PostgreSQL authentication rules for
+the import login. A stale rule set stops the operation. For an already fenced
+stack, `make stack-down STACK=trial` followed by `make stack-infra STACK=trial`
+recreates the containers with the release's mounted `deploy/pg_hba.conf` and
+preserves the named data volumes. A limiter restart requires its documented
+recovery procedure before eventual activation.
+
+For a stack with an enrolled key whose pinned application image predates
+`operator recovery verify`, set `RECOVERY_VERIFY_IMAGE` to the immutable
+`sha256:…` ID of a trusted, locally installed Darkhorse image that includes the
+command. That image runs only the verifier, with read-only access to recovery
+control. A stack without its original quarantine receipt cannot use this path.
+
+The PostgreSQL administrator provisions the target and its roles. A separate,
+restricted login runs `pg_restore` in one transaction. The restored object owner
+has no login and cannot grant connections to the database. Use a dump from a
+trusted source. Its SQL executes with the import role's authority. [PostgreSQL archive restoration](https://www.postgresql.org/docs/18/app-pgrestore.html).
+
+If the restore is interrupted or the final acknowledgement is lost, retain
+the operation UUID, database and roles for inspection. On a hard host failure,
+check the active PostgreSQL sessions and the login flag of the operation-specific
+role from the maintenance database before further recovery work. A database
+administrator must match the database and both roles to the original receipt
+before sealing an interrupted import. From the trusted maintenance database,
+disable the import login, clear its password, revoke its membership in the
+operation-specific object-owner role, revoke its `CONNECT` and the owner's
+database `CREATE` privilege, then terminate and verify the absence of sessions
+for that login. Verify the ordinary application roles still lack `CONNECT`. The application
+and its workers remain fenced throughout. Repeating the command
+refuses an existing target. The existence of a database alone cannot establish
+that the import completed. Keep the original archive and external quarantine
+receipt. The API and delivery workers stay offline after a successful import.
 
 ### Returning to service
 

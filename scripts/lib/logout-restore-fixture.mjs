@@ -5,6 +5,7 @@ import {
   logoutSnapshotQuery,
   parseLogoutSnapshot,
 } from "./logout-restore-snapshot.mjs";
+import { requireQuarantine } from "./restore-quarantine-fixture.mjs";
 
 export const logoutRestoreFixture = `BEGIN;
 SET LOCAL statement_timeout='5s';
@@ -85,8 +86,7 @@ END $fixture$;
 COMMIT;`;
 
 async function query(compose, stack, database, input) {
-  if (!["darkhorse", "quarantine"].includes(database))
-    throw new Error("Logout restore database rejected.");
+  if (database !== "darkhorse") requireQuarantine(database);
   return compose(
     stack,
     [
@@ -112,13 +112,14 @@ export async function readLogoutSnapshot(compose, stack, database) {
   return parseLogoutSnapshot(result.stdout);
 }
 
-export async function assertQuarantinedLogoutHistory(compose, stack) {
+export async function assertQuarantinedLogoutHistory(compose, stack, database) {
+  requireQuarantine(database);
   // Verify restored triggers, not just restored values. Every attempted write
   // must fail with the immutable-record trigger, and the transaction rolls back.
   await query(
     compose,
     stack,
-    "quarantine",
+    database,
     `BEGIN;
 SET LOCAL statement_timeout='5s';
 SET LOCAL lock_timeout='1s';

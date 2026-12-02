@@ -239,31 +239,43 @@ export async function makeRecoveryRequest(stack, archive) {
   );
 }
 
+async function recoveryProof(request, signature, digest) {
+  const signed = utf8.decode(await smallFile(request, 4096));
+  const detached = await smallFile(signature, 64);
+  if (detached.length !== 64)
+    throw new Error("Expected a raw 64-byte detached Ed25519 signature.");
+  const input =
+    JSON.stringify({
+      request: signed,
+      signature: detached.toString("base64"),
+      archive_sha256: digest,
+    }) + "\n";
+  if (Buffer.byteLength(input) > 16384)
+    throw new Error("Recovery input exceeds 16 KiB.");
+  return { signed, input };
+}
+
+function recoveryCommand(stack, args, input, options) {
+  return compose(stack, ["run", "--rm", "--no-deps", "-T", ...args], {
+    ...options,
+    input,
+  });
+}
+
 export async function beginRecovery(
   stack,
   { archive, request, signature },
   options = {},
 ) {
   await stopped(stack);
-  const signedRequest = utf8.decode(await smallFile(request, 4096));
-  const detached = await smallFile(signature, 64);
-  if (detached.length !== 64)
-    throw new Error("Expected a raw 64-byte detached Ed25519 signature.");
-  const input =
-    JSON.stringify({
-      request: signedRequest,
-      signature: detached.toString("base64"),
-      archive_sha256: await archiveDigest(archive),
-    }) + "\n";
-  if (Buffer.byteLength(input) > 16384)
-    throw new Error("Recovery input exceeds 16 KiB.");
-  return compose(
+  const proof = await recoveryProof(
+    request,
+    signature,
+    await archiveDigest(archive),
+  );
+  return recoveryCommand(
     stack,
     [
-      "run",
-      "--rm",
-      "--no-deps",
-      "-T",
       "--user",
       `${process.getuid()}:${process.getgid()}`,
       "recovery",
@@ -272,6 +284,44 @@ export async function beginRecovery(
       "recovery",
       "begin",
     ],
-    { ...options, input },
+    proof.input,
+    options,
   );
+}
+
+export async function verifyRecoveryArchive(
+  stack,
+  { archiveSha256, request, signature },
+  options = {},
+) {
+  const image = stack.env.RECOVERY_VERIFY_IMAGE || stack.settings.image;
+  if (!/^sha256:[a-f0-9]{64}$/.test(image))
+    throw new Error(
+      "Select a trusted, locally available immutable recovery image ID.",
+    );
+  const proof = await recoveryProof(request, signature, archiveSha256);
+  const result = await recoveryCommand(
+    stack,
+    ["recovery-verify", "--output", "json", "operator", "recovery", "verify"],
+    proof.input,
+    {
+      ...options,
+      env: { ...stack.env, DARKHORSE_STACK_VERIFY_IMAGE: image },
+      capture: true,
+    },
+  );
+  if (result.code !== 0)
+    throw new Error("Recovery receipt verification failed.");
+  const acknowledgement = JSON.parse(result.stdout);
+  if (
+    acknowledgement?.schema_version !== 1 ||
+    acknowledgement.ok !== true ||
+    acknowledgement.data?.verified !== true
+  )
+    throw new Error("Missing verified quarantine receipt.");
+  // Use the exact signed bytes accepted by the native process. The request file can change after verification.
+  const { operation, archive_sha256 } = JSON.parse(proof.signed);
+  if (!uuidV4.test(operation) || archive_sha256 !== archiveSha256)
+    throw new Error("Invalid verified recovery operation.");
+  return { operation, archive_sha256 };
 }

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { run } from "./command.mjs";
 import { compose } from "./deployment-operations.mjs";
+import { assertNoRecoveryObjects } from "./recovery-test-restore.mjs";
 import {
   checkDamagedServingPermit,
   checkQuarantinedStarts,
@@ -23,6 +24,23 @@ function make(stack, target, paths) {
     signal: stack.signal,
     ...captured,
   });
+}
+
+function requestPaths(fixture, archive) {
+  return {
+    RECOVERY_ARCHIVE: archive,
+    RECOVERY_REQUEST: join(fixture.directory, "request.json"),
+    RECOVERY_SIGNATURE: join(fixture.directory, "request.sig"),
+  };
+}
+
+async function signRequest(paths, text, key, signed = text) {
+  await writeFile(paths.RECOVERY_REQUEST, text, { mode: 0o600 });
+  await writeFile(
+    paths.RECOVERY_SIGNATURE,
+    sign(null, Buffer.from(signed), key),
+    { mode: 0o600 },
+  );
 }
 
 export async function enrollRecoveryFixture(stack) {
@@ -92,7 +110,7 @@ async function requestFor(stack, path, expectedDigest) {
   return { text: result.stdout, value };
 }
 
-export async function checkServingRecoveryLock(stack, fixture) {
+export async function checkServingRecoveryLock(stack, fixture, query) {
   // The disposable public file supplies archive bytes for this overlap only.
   // The end-to-end admission below uses the verified PostgreSQL archive.
   const sha = digest(await readFile(fixture.publicPath));
@@ -103,6 +121,12 @@ export async function checkServingRecoveryLock(stack, fixture) {
     result.stderr.includes("Recovery request denied."),
     "live service holds the gate",
   );
+  const paths = requestPaths(fixture, fixture.publicPath);
+  await signRequest(paths, text, fixture.privateKey);
+  const restore = await make(stack, "stack-recovery-restore", paths);
+  assert.notEqual(restore.code, 0, "restore while serving must fail");
+  assert.match(restore.stderr, /Stop the application/);
+  await assertNoRecoveryObjects(query);
   assert.deepEqual((await readdir(fixture.control)).sort(), [
     "administrator",
     "deployment",
@@ -263,26 +287,28 @@ async function checkArchiveIsolation(stack, fixture, archive, bytes) {
   check(Buffer.from(decoded.stdout));
 }
 
-export async function admitRecoveryFixture(stack, fixture, archive, bytes) {
+export async function admitRecoveryFixture(
+  stack,
+  fixture,
+  archive,
+  bytes,
+  query,
+) {
   await checkArchiveIsolation(stack, fixture, archive, bytes);
   const archivePath = join(archive, "database.dump");
   const sha = digest(bytes);
   const { text, value } = await requestFor(stack, archivePath, sha);
-  const paths = {
-    RECOVERY_ARCHIVE: archivePath,
-    RECOVERY_REQUEST: join(fixture.directory, "request.json"),
-    RECOVERY_SIGNATURE: join(fixture.directory, "request.sig"),
-  };
-  async function prepare(text, key = fixture.privateKey, signed = text) {
-    await writeFile(paths.RECOVERY_REQUEST, text, { mode: 0o600 });
-    await writeFile(
-      paths.RECOVERY_SIGNATURE,
-      sign(null, Buffer.from(signed), key),
-      { mode: 0o600 },
-    );
-  }
+  const paths = requestPaths(fixture, archivePath);
+  const prepare = (text, key = fixture.privateKey, signed = text) =>
+    signRequest(paths, text, key, signed);
   const begin = (overrides) =>
     make(stack, "stack-recovery-begin", { ...paths, ...overrides });
+  const restore = (overrides) =>
+    make(stack, "stack-recovery-restore", { ...paths, ...overrides });
+  async function denyRestore(label, overrides) {
+    assert.notEqual((await restore(overrides)).code, 0, label);
+    await assertNoRecoveryObjects(query);
+  }
   const servingEntries = ["administrator", "deployment", "serving"];
   async function denied(label, overrides) {
     const result = await begin(overrides);
@@ -296,6 +322,7 @@ export async function admitRecoveryFixture(stack, fixture, archive, bytes) {
   await prepare(text, fixture.other);
   await denied("wrong signer");
   await prepare(text);
+  await denyRestore("restore cannot admit its own signed operation");
   await denied("different archive bytes", {
     RECOVERY_ARCHIVE: fixture.publicPath,
   });
@@ -321,13 +348,24 @@ export async function admitRecoveryFixture(stack, fixture, archive, bytes) {
   const receipt = `quarantine-${value.operation}-${sha}-${digest(fixture.rawKey)}`;
   await interruptAfterReceipt(stack, fixture, text, sha, receipt);
   const entries = ["administrator", "deployment", receipt].sort();
-  assert.deepEqual((await readdir(fixture.control)).sort(), entries);
-  assert.ok(
-    (await readFile(join(fixture.control, receipt))).equals(
-      await readFile(join(fixture.control, "deployment")),
-    ),
-    "durable receipt retains the deployment and issuer binding",
-  );
+  async function checkReceipt() {
+    assert.deepEqual((await readdir(fixture.control)).sort(), entries);
+    assert.equal(
+      await readFile(join(fixture.control, receipt), "utf8"),
+      `${value.deployment}\n${value.issuer}\n`,
+      "durable receipt retains the deployment and issuer binding",
+    );
+    assert.equal(
+      await readFile(join(fixture.control, "deployment"), "utf8"),
+      `${value.deployment}\n${value.issuer}\n`,
+    );
+    assert.ok(
+      (await readFile(join(fixture.control, "administrator"))).equals(
+        fixture.rawKey,
+      ),
+    );
+  }
+  await checkReceipt();
   await checkQuarantinedStarts(stack);
   assert.equal((await begin()).code, 0, "exact retry from a fresh process");
   await prepare(encode({ ...value, operation: randomUUID() }));
@@ -345,4 +383,32 @@ export async function admitRecoveryFixture(stack, fixture, archive, bytes) {
   );
   assert.deepEqual((await readdir(fixture.control)).sort(), entries);
   await checkQuarantinedRestart(stack);
+  await prepare(text, fixture.other);
+  await denyRestore(
+    "restore rechecks detached signature against the enrolled administrator",
+  );
+  await prepare(encode({ ...value, operation: randomUUID() }));
+  await denyRestore("restore requires the exact admitted operation");
+  await prepare(text);
+  const alteredPath = join(fixture.directory, "altered.dump");
+  const altered = Buffer.concat([bytes, Buffer.of(0x00)]);
+  await writeFile(alteredPath, altered, {
+    flag: "wx",
+    mode: 0o600,
+  });
+  try {
+    await denyRestore(
+      "appending one byte to the admitted archive denies import",
+      { RECOVERY_ARCHIVE: alteredPath },
+    );
+    await prepare(encode({ ...value, archive_sha256: digest(altered) }));
+    await denyRestore(
+      "new signature cannot substitute an archive after admission",
+      { RECOVERY_ARCHIVE: alteredPath },
+    );
+  } finally {
+    await unlink(alteredPath);
+  }
+  await prepare(text);
+  return { operation: value.operation, restore, checkReceipt };
 }

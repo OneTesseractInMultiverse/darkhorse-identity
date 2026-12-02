@@ -41,39 +41,75 @@ fn serving_at(
 
 /// Authenticate and durably quarantine. A retry must prove the original binding again.
 pub fn begin() -> Result<(), &'static str> {
-    let issuer = env::var("DARKHORSE_PUBLIC_ORIGIN").ok();
-    begin_at(
-        Path::new(CONTROL_DIR),
-        issuer.as_deref(),
-        std::io::stdin().lock(),
-    )
+    LockedRequest::read()?.begin()
 }
 
-fn begin_at(path: &Path, issuer: Option<&str>, input: impl Read) -> Result<(), &'static str> {
-    let issuer = issuer.ok_or(REQUEST_DENIED)?;
-    let envelope = proof::Envelope::read(input).map_err(|_| REQUEST_DENIED)?;
-    let dir = control::directory(path)
-        .map_err(|_| REQUEST_DENIED)?
-        .ok_or(REQUEST_DENIED)?;
-    dir.try_lock().map_err(|_| REQUEST_DENIED)?;
-    let state = Control::read(&dir, issuer).map_err(|_| REQUEST_DENIED)?;
-    let administrator = state.administrator.as_ref().ok_or(REQUEST_DENIED)?;
-    let receipt = envelope
-        .receipt(administrator, &state.deployment, issuer)
-        .map_err(|_| REQUEST_DENIED)?;
-    match decide(
-        state.serving,
-        state.receipt.as_deref(),
-        Action::Begin(&receipt),
-    ) {
-        Ok(Decision::Fence) => {
-            renameat(&dir, "serving", &dir, receipt.as_str()).map_err(|_| UNCERTAIN)?
-        }
-        Ok(Decision::Confirm) => {}
-        _ => return Err(REQUEST_DENIED),
+/// Authenticate the original request and confirm the existing durable receipt.
+pub fn verify() -> Result<(), &'static str> {
+    LockedRequest::read()?.verify()
+}
+
+struct LockedRequest {
+    dir: File,
+    state: Control,
+    receipt: String,
+}
+
+impl LockedRequest {
+    fn read() -> Result<Self, &'static str> {
+        let issuer = env::var("DARKHORSE_PUBLIC_ORIGIN").ok();
+        Self::read_at(
+            Path::new(CONTROL_DIR),
+            issuer.as_deref(),
+            std::io::stdin().lock(),
+        )
     }
-    // A prior process may have exited between rename and sync. Retry syncs too.
-    dir.sync_all().map_err(|_| UNCERTAIN)
+
+    fn read_at(path: &Path, issuer: Option<&str>, input: impl Read) -> Result<Self, &'static str> {
+        let issuer = issuer.ok_or(REQUEST_DENIED)?;
+        let envelope = proof::Envelope::read(input).map_err(|_| REQUEST_DENIED)?;
+        let dir = control::directory(path)
+            .map_err(|_| REQUEST_DENIED)?
+            .ok_or(REQUEST_DENIED)?;
+        dir.try_lock().map_err(|_| REQUEST_DENIED)?;
+        let state = Control::read(&dir, issuer).map_err(|_| REQUEST_DENIED)?;
+        let administrator = state.administrator.as_ref().ok_or(REQUEST_DENIED)?;
+        let receipt = envelope
+            .receipt(administrator, &state.deployment, issuer)
+            .map_err(|_| REQUEST_DENIED)?;
+        Ok(Self {
+            dir,
+            state,
+            receipt,
+        })
+    }
+
+    fn decision(&self, action: Action<'_>) -> Result<Decision, &'static str> {
+        decide(self.state.serving, self.state.receipt.as_deref(), action)
+            .map_err(|_| REQUEST_DENIED)
+    }
+
+    fn begin(self) -> Result<(), &'static str> {
+        match self.decision(Action::Begin(&self.receipt))? {
+            Decision::Fence => renameat(&self.dir, "serving", &self.dir, self.receipt.as_str())
+                .map_err(|_| UNCERTAIN)?,
+            Decision::Confirm => {}
+            Decision::Serve => return Err(REQUEST_DENIED),
+        }
+        self.sync()
+    }
+
+    fn verify(self) -> Result<(), &'static str> {
+        if self.decision(Action::Verify(&self.receipt))? != Decision::Confirm {
+            return Err(REQUEST_DENIED);
+        }
+        self.sync()
+    }
+
+    fn sync(self) -> Result<(), &'static str> {
+        // A prior begin may have exited after rename. Sync under the same lock before acknowledging.
+        self.dir.sync_all().map_err(|_| UNCERTAIN)
+    }
 }
 
 fn bounded(input: impl Read, limit: u64) -> Result<Vec<u8>, Denied> {

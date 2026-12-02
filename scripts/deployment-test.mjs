@@ -28,10 +28,8 @@ import {
   readLogoutSnapshot,
   assertQuarantinedLogoutHistory,
 } from "./lib/logout-restore-fixture.mjs";
-import {
-  createQuarantine,
-  assertQuarantineConnectionsDenied,
-} from "./lib/restore-quarantine-fixture.mjs";
+import { requireQuarantine } from "./lib/restore-quarantine-fixture.mjs";
+import { qualifyRestore, restoreProbe } from "./lib/recovery-test-restore.mjs";
 import {
   admitRecoveryFixture,
   checkServingRecoveryLock,
@@ -75,7 +73,8 @@ async function port() {
   return value;
 }
 const captured = { capture: true };
-async function sql(statement, acceptFailure = false) {
+async function sql(statement, acceptFailure = false, database = "darkhorse") {
+  if (database !== "darkhorse") requireQuarantine(database);
   const result = await compose(
     stack,
     [
@@ -86,7 +85,7 @@ async function sql(statement, acceptFailure = false) {
       "-U",
       "postgres",
       "-d",
-      "darkhorse",
+      database,
       "-At",
       "-v",
       "ON_ERROR_STOP=1",
@@ -105,6 +104,9 @@ async function sql(statement, acceptFailure = false) {
     );
   }
   return result;
+}
+async function query(statement, database) {
+  return (await sql(statement, false, database)).stdout.trim();
 }
 async function operation(command, args = [], options = {}) {
   return operator(stack, command, args, { ...captured, ...options });
@@ -173,9 +175,20 @@ async function prepare() {
       options: { "max-size": "10m", "max-file": "2" },
     });
   assert.deepEqual(operations.api.command, ["serve-managed"]);
-  assert.equal(operations.recovery.network_mode, "none");
-  assert.deepEqual(operations.recovery.secrets ?? [], []);
-  for (const name of ["api", "account", "migrator", "operator", "recovery"]) {
+  for (const name of ["recovery", "recovery-verify"]) {
+    assert.equal(operations[name].network_mode, "none");
+    assert.deepEqual(operations[name].secrets ?? [], []);
+    assert.equal(operations[name].read_only, true);
+    assert.equal(operations[name].volumes.length, 1);
+  }
+  for (const name of [
+    "api",
+    "account",
+    "migrator",
+    "operator",
+    "recovery",
+    "recovery-verify",
+  ]) {
     const [mount] = operations[name].volumes;
     assert.equal(mount.target, "/run/darkhorse-recovery");
     assert.equal(mount.source, join(stack.directory, "recovery"));
@@ -805,7 +818,13 @@ async function stoppedAccountChecks(settings, input, exec) {
 }
 async function archive(recovery) {
   await compose(stack, ["stop", "edge", "api"], captured);
-  for (const role of ["operator", "migrator", "account", "recovery"]) {
+  for (const role of [
+    "operator",
+    "migrator",
+    "account",
+    "recovery",
+    "recovery-verify",
+  ]) {
     const job = (
       await compose(
         stack,
@@ -826,7 +845,8 @@ async function archive(recovery) {
       await assert.rejects(backup(stack), /Stop the application/);
       await assert.rejects(migrate(stack), /Stop the application/);
     } finally {
-      await command("docker", ["stop", job], {
+      // This disposable process only sleeps to hold its workload slot.
+      await command("docker", ["stop", "--time", "1", job], {
         ...captured,
         signal: undefined,
       });
@@ -834,6 +854,7 @@ async function archive(recovery) {
   }
   await stopped(stack);
   await sql(logoutRestoreFixture);
+  await sql(restoreProbe);
   const logoutBefore = await readLogoutSnapshot(compose, stack, "darkhorse");
   const archive = await backup(stack);
   const auditCountsQuery =
@@ -871,70 +892,29 @@ async function archive(recovery) {
     "token_audit",
   ])
     assert.ok(inventory.stdout.includes(table), `archive table ${table}`);
-  await admitRecoveryFixture(stack, recovery, archive, bytes);
+  const admission = await admitRecoveryFixture(
+    stack,
+    recovery,
+    archive,
+    bytes,
+    query,
+  );
   assertLogoutRestore(
     logoutBefore,
     await readLogoutSnapshot(compose, stack, "darkhorse"),
   );
-  await sql(createQuarantine);
-  await assertQuarantineConnectionsDenied(compose, stack);
-  await compose(
-    stack,
-    [
-      "exec",
-      "-T",
-      "postgres",
-      "pg_restore",
-      "-U",
-      "postgres",
-      "-d",
-      "quarantine",
-      "--exit-on-error",
-    ],
-    { input: bytes, capture: true },
-  );
-  await assertQuarantineConnectionsDenied(compose, stack);
-  const restored = await compose(
-    stack,
-    [
-      "exec",
-      "-T",
-      "postgres",
-      "psql",
-      "-U",
-      "postgres",
-      "-d",
-      "quarantine",
-      "-Atc",
-      auditCountsQuery,
-    ],
-    captured,
-  );
-  assert.equal(restored.stdout.trim(), auditCounts);
-  const restoredLifecycle = await compose(
-    stack,
-    [
-      "exec",
-      "-T",
-      "postgres",
-      "psql",
-      "-U",
-      "postgres",
-      "-d",
-      "quarantine",
-      "-Atc",
-      lifecycleCountsQuery,
-    ],
-    captured,
-  );
-  assert.equal(restoredLifecycle.stdout.trim(), lifecycleCounts);
-  await assertQuarantinedLogoutHistory(compose, stack);
-  assertLogoutRestore(
-    logoutBefore,
-    await readLogoutSnapshot(compose, stack, "quarantine"),
-  );
+  const database = await qualifyRestore(stack, admission, query);
+  await assertQuarantinedLogoutHistory(compose, stack, database);
+  for (const selected of ["darkhorse", database]) {
+    assert.equal(await query(auditCountsQuery, selected), auditCounts);
+    assert.equal(await query(lifecycleCountsQuery, selected), lifecycleCounts);
+    assertLogoutRestore(
+      logoutBefore,
+      await readLogoutSnapshot(compose, stack, selected),
+    );
+  }
   console.log(
-    "Cache degradation, limiter recovery, database outage, durable restart, independently signed recovery admission and quarantined lifecycle/audit/logout archive restore passed.",
+    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import and managed quarantine restore with lifecycle/audit/logout history passed.",
   );
 }
 
@@ -1305,7 +1285,7 @@ async function main() {
     captured,
   );
   await check(stack);
-  if (recovery) await checkServingRecoveryLock(stack, recovery);
+  if (recovery) await checkServingRecoveryLock(stack, recovery, query);
   const ca = await readFile(join(stack.directory, "secrets/ca.pem"));
   await transport(origin, ca);
   const client = await sso(origin, ca, principal, password);

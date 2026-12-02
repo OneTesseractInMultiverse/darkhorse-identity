@@ -76,7 +76,7 @@ fn execute(
     operator::confirmation::confirm(&command, confirmed, format, auth_stdin, locale)?;
     // Hold the shared directory lock through the entire runtime, including worker shutdown.
     let _serving_lease = match command {
-        Command::RecoveryBegin => None,
+        Command::RecoveryBegin | Command::RecoveryVerify => None,
         _ => darkhorse_adapters::recovery::serving_lease(command == Command::ServeManaged)?,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()

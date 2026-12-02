@@ -322,3 +322,79 @@ if (args.includes("ps")) {
     await writeFile(file, file === signature ? sig : signed.stdout);
   }
 });
+
+test("restore proof returns only the operation bound to the staged digest and a successful native verification", async (t) => {
+  const { verifyRecoveryArchive } =
+    await import("../../lib/deployment-recovery.mjs");
+  const { stack } = await recoveryMake(t);
+  const digest = "a".repeat(64);
+  const operation = "1b009993-8434-412f-a5a7-8607d824aa20";
+  const raw = JSON.stringify({ operation, archive_sha256: digest }) + "\n";
+  await writeFile("request.json", raw);
+  await writeFile("signature.bin", Buffer.alloc(64, 7));
+  await writeFile(
+    "docker",
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (!args.includes("recovery-verify") || process.env.DARKHORSE_STACK_VERIFY_IMAGE !== process.env.EXPECTED_VERIFY_IMAGE || args.slice(-3).join(" ") !== "operator recovery verify" ||
+    args.includes("--yes") || !args.includes("--output") || !args.includes("json")) process.exit(2);
+let input = "";
+for await (const chunk of process.stdin) input += chunk;
+const envelope = JSON.parse(input);
+if (envelope.request !== process.env.EXPECTED_REQUEST ||
+    envelope.archive_sha256 !== process.env.EXPECTED_HASH ||
+    envelope.signature !== Buffer.alloc(64,7).toString("base64")) process.exit(3);
+process.stdout.write(process.env.ACK);
+process.exitCode = Number(process.env.EXIT_CODE);
+`,
+    { mode: 0o755 },
+  );
+  const ack = JSON.stringify({
+    schema_version: 1,
+    ok: true,
+    data: { verified: true },
+  });
+  const verify = (hash, reply = ack, code = 0, imageOverride = "") =>
+    verifyRecoveryArchive(
+      {
+        ...stack,
+        env: {
+          ...stack.env,
+          PATH: process.cwd() + ":" + stack.env.PATH,
+          ACK: reply,
+          EXIT_CODE: String(code),
+          EXPECTED_REQUEST: raw,
+          EXPECTED_HASH: digest,
+          RECOVERY_VERIFY_IMAGE: imageOverride,
+          EXPECTED_VERIFY_IMAGE: imageOverride || stack.settings.image,
+        },
+      },
+      {
+        archiveSha256: hash,
+        request: "request.json",
+        signature: "signature.bin",
+      },
+    );
+  assert.deepEqual(await verify(digest), { operation, archive_sha256: digest });
+  assert.deepEqual(await verify(digest, ack, 0, "sha256:" + "f".repeat(64)), {
+    operation,
+    archive_sha256: digest,
+  });
+  await assert.rejects(verify(digest, ack, 0, "darkhorse:local"), /immutable/);
+  for (const [hash, reply, code] of [
+    ["b".repeat(64), ack, 0],
+    [digest, ack, 1],
+    [digest, "{}", 0],
+    [
+      digest,
+      JSON.stringify({
+        schema_version: 1,
+        ok: true,
+        data: { quarantined: true },
+      }),
+      0,
+    ],
+    [digest, "truncated", 0],
+  ])
+    await assert.rejects(verify(hash, reply, code));
+});

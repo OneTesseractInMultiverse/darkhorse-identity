@@ -1,0 +1,298 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import {
+  mkdtemp,
+  open,
+  readFile,
+  readdir,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { restoreQuarantinedArchive } from "../../lib/deployment-recovery-restore.mjs";
+
+const operation = "82ed9a1c-2cab-4570-a14f-c669542da2c8";
+const database = "dh_recovery_82ed9a1c2cab4570a14fc669542da2c8";
+const owner = "dh_restore_82ed9a1c2cab4570a14fc669542da2c8";
+const bytes = Buffer.alloc(1024 * 1024 + 17, 0x56);
+bytes.write("PGDMP");
+const digest = createHash("sha256").update(bytes).digest("hex");
+
+async function fixture(t, scenario, signal) {
+  const dir = await mkdtemp(join(tmpdir(), "darkhorse-restore-test-"));
+  t.after(() => rm(dir, { recursive: true }));
+  const paths = Object.fromEntries(
+    ["archive", "request", "signature"].map((key) => [key, join(dir, key)]),
+  );
+  const record = {
+    action: "darkhorse.recovery.begin.v1",
+    deployment: "718a739b-1c5f-4674-89bc-21df61ae835a",
+    issuer: "https://issuer.localhost:9443",
+    operation,
+    archive_sha256: digest,
+  };
+  await writeFile(paths.archive, bytes);
+  await writeFile(paths.request, JSON.stringify(record) + "\n");
+  await writeFile(paths.signature, Buffer.alloc(64));
+  const log = join(dir, "calls");
+  await writeFile(log, "");
+  await writeFile(
+    join(dir, "docker"),
+    `#!/usr/bin/env node
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+const args = process.argv.slice(2);
+const scenario = process.env.SCENARIO;
+const record = JSON.parse(fs.readFileSync(process.env.REQUEST, "utf8"));
+function log(value) { fs.appendFileSync(process.env.CALLS, JSON.stringify(value) + "\\n"); }
+if (args.includes("ps")) {
+  log({ step: "stopped" });
+  console.log(scenario === "busy" ? "account" : "postgres");
+} else if (args.includes("run") && args.includes("verify")) {
+  const input = JSON.parse(fs.readFileSync(0));
+  log({ step: "verify", input });
+  if (scenario === "unsigned" || input.archive_sha256 !== record.archive_sha256) process.exit(1);
+  fs.writeFileSync(process.env.ARCHIVE, "overwritten after verification");
+  console.log(JSON.stringify({schema_version: 1, ok: true, data: {verified: true}}));
+} else if (args.includes("psql")) {
+  const role = args[args.indexOf("-U")+1];
+  const db = args[args.indexOf("-d")+1];
+  if (role === "postgres") {
+    const sql = fs.readFileSync(0, "utf8");
+    log({step: "admin", db, sql, args});
+    if (scenario === "cancel-activation" && sql.includes(" LOGIN;")) {
+      log({step: "activating"});
+      const until = Date.now() + 5000;
+      while (!fs.existsSync(process.env.ACK) && Date.now() < until) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+      if (!fs.existsSync(process.env.ACK)) process.exit(5);
+      log({step: "activated"});
+    }
+    if (scenario === "occupied" && sql.includes("CREATE DATABASE")) process.exit(3);
+    if (scenario === "existing-role" && sql.includes("CREATE ROLE")) process.exit(3);
+    if (scenario === "unsealed" && sql.includes("REVOKE CONNECT ON DATABASE")) process.exit(3);
+  } else {
+    log({step:"probe", args});
+    const host = args.includes("-h") ? "127.0.0.1" : "[local]";
+    const encryption = args.includes("PGSSLMODE=require") ? "SSL encryption" : "no encryption";
+    console.error('psql: error: FATAL:  pg_hba.conf rejects connection for host "' + host + '", user "' + role + '", database "' + db + '", ' + encryption);
+    process.exit(2);
+  }
+} else if (args.includes("pg_restore")) {
+  const source = fs.fstatSync(0);
+  const imported = fs.readFileSync(0);
+  log({ step: "import", args, mode: source.mode & 0o777, links: source.nlink,
+    digest: crypto.createHash("sha256").update(imported).digest("hex") });
+  if (scenario === "failed") { console.error("synthetic private archive contents"); process.exit(1); }
+} else process.exit(6);
+`,
+    { mode: 0o700 },
+  );
+  const stack = {
+    args: ["compose", "--project-name", "fixture"],
+    directory: dir,
+    signal,
+    settings: { origin: record.issuer, image: "sha256:" + "1".repeat(64) },
+    env: {
+      ...process.env,
+      PATH: dir + ":" + process.env.PATH,
+      CALLS: log,
+      SCENARIO: scenario,
+      ARCHIVE: paths.archive,
+      REQUEST: paths.request,
+      ACK: join(dir, "ack"),
+    },
+  };
+  return {
+    async restore() {
+      return restoreQuarantinedArchive(stack, paths, { signal });
+    },
+    async calls() {
+      return (await readFile(log, "utf8"))
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map(JSON.parse);
+    },
+    dir,
+    paths,
+  };
+}
+
+test("the stopped guard precedes input access and a rejected admission never creates a database", async (t) => {
+  for (const scenario of ["busy", "unsigned"]) {
+    const f = await fixture(t, scenario);
+    if (scenario === "busy") await rm(f.paths.archive);
+    await assert.rejects(f.restore());
+    const calls = await f.calls();
+    assert.deepEqual(
+      calls.map((c) => c.step),
+      scenario === "busy" ? ["stopped"] : ["stopped", "verify"],
+    );
+  }
+});
+
+test("empty, symlinked, and oversized sparse inputs create no snapshot or database", async (t) => {
+  const f = await fixture(t, "bad-file");
+  await rm(f.paths.archive);
+  await symlink(f.paths.request, f.paths.archive);
+  await assert.rejects(f.restore());
+  await rm(f.paths.archive);
+  await writeFile(f.paths.archive, "");
+  await assert.rejects(f.restore());
+  await using sparse = await open(f.paths.archive, "r+");
+  await sparse.truncate(8 * 1024 ** 3 + 1);
+  await assert.rejects(f.restore());
+  assert.deepEqual(
+    (await f.calls()).map((c) => c.step),
+    ["stopped", "stopped", "stopped"],
+  );
+  assert.deepEqual((await readdir(f.dir)).sort(), [
+    "archive",
+    "calls",
+    "docker",
+    "request",
+    "signature",
+  ]);
+});
+
+test("restore uses the verified anonymous bytes and a per-operation unprivileged login", async (t) => {
+  const f = await fixture(t, "valid");
+  assert.equal(await f.restore(), database);
+  const calls = await f.calls();
+  for (const call of calls.filter((c) => c.step === "admin")) {
+    assert.ok(call.args.includes("PGCONNECT_TIMEOUT=5"));
+    const options = call.args.find((arg) => arg.startsWith("PGOPTIONS="));
+    assert.match(options || "", /statement_timeout=[1-9]/);
+    assert.match(options || "", /lock_timeout=[1-9]/);
+  }
+  const i = calls.findIndex((c) => c.step === "import");
+  assert.ok(i > 0);
+  const imported = calls[i];
+  assert.equal(imported.digest, digest);
+  assert.equal(
+    imported.args[imported.args.indexOf("--user") + 1],
+    "65534:65534",
+  );
+  assert.equal(imported.mode, 0o400);
+  assert.equal(imported.links, 0);
+  assert.equal(imported.args[imported.args.indexOf("-U") + 1], database);
+  assert.equal(imported.args[imported.args.indexOf("-d") + 1], database);
+  assert.equal(imported.args[imported.args.indexOf("--role") + 1], owner);
+  for (const flag of [
+    "--single-transaction",
+    "--exit-on-error",
+    "--no-owner",
+    "--no-privileges",
+    "--format=custom",
+  ])
+    assert.ok(imported.args.includes(flag), flag);
+  const setup = calls
+    .slice(0, i)
+    .filter((c) => c.step === "admin")
+    .map((c) => c.sql)
+    .join("\n");
+  assert.match(
+    setup,
+    new RegExp("CREATE DATABASE " + database + "[^;]+ALLOW_CONNECTIONS false"),
+  );
+  assert.match(
+    setup,
+    /REVOKE ALL ON DATABASE [a-z0-9_]+ FROM PUBLIC, darkhorse_runtime, darkhorse_operator, darkhorse_owner/,
+  );
+  assert.match(setup, new RegExp("CREATE ROLE " + owner + " NOLOGIN"));
+  assert.match(setup, /VALID UNTIL '-infinity'/);
+  assert.match(setup, new RegExp("ALTER SCHEMA public OWNER TO " + owner));
+  assert.match(
+    setup,
+    new RegExp("GRANT CREATE ON DATABASE " + database + " TO " + owner),
+  );
+  assert.match(
+    calls.at(-1).sql,
+    new RegExp("ALTER ROLE " + database + " NOLOGIN"),
+  );
+});
+
+test("an occupied target is preserved without import or role modification", async (t) => {
+  const f = await fixture(t, "occupied");
+  await assert.rejects(f.restore(), new RegExp(database));
+  const calls = await f.calls();
+  assert.equal(
+    calls.some((c) => c.step === "import"),
+    false,
+  );
+  const sql = calls
+    .filter((c) => c.step === "admin")
+    .map((c) => c.sql)
+    .join("\n");
+  assert.match(sql, /CREATE DATABASE/);
+  assert.doesNotMatch(sql, /DROP DATABASE|ALTER ROLE|CREATE ROLE/);
+});
+
+test("an import failure seals its login and reports only the retained target", async (t) => {
+  const f = await fixture(t, "failed");
+  await assert.rejects(f.restore(), (err) => {
+    assert.match(err.message, new RegExp(database));
+    assert.doesNotMatch(err.message, /synthetic private archive/);
+    return true;
+  });
+  const calls = await f.calls();
+  assert.ok(calls.some((c) => c.step === "import"));
+  assert.match(
+    calls.at(-1).sql,
+    new RegExp("ALTER ROLE " + database + " NOLOGIN"),
+  );
+  assert.doesNotMatch(calls.at(-1).sql, /DROP DATABASE/);
+  assert.equal(calls.at(-1).db, "postgres");
+});
+
+test("failure to reserve a role never disables an existing login", async (t) => {
+  const f = await fixture(t, "existing-role");
+  await assert.rejects(f.restore(), new RegExp(database));
+  const calls = await f.calls();
+  assert.match(calls.at(-1).sql, /CREATE ROLE/);
+  assert.equal(
+    calls.some((c) => c.step === "import"),
+    false,
+  );
+});
+
+test("failure to confirm closure identifies the target and unconfirmed login", async (t) => {
+  const f = await fixture(t, "unsealed");
+  await assert.rejects(f.restore(), (err) => {
+    assert.match(err.message, new RegExp(database));
+    assert.match(err.message, /confirm.*login/i);
+    return true;
+  });
+  assert.equal((await f.calls()).at(-1).db, "postgres");
+});
+
+test("cancellation during LOGIN waits for its acknowledgement before revoking privileges", async (t) => {
+  const controller = new AbortController();
+  const f = await fixture(t, "cancel-activation", controller.signal);
+  const rejected = assert.rejects(f.restore(), new RegExp(database));
+  const until = Date.now() + 5000;
+  while (!(await f.calls()).some((c) => c.step === "activating")) {
+    if (Date.now() > until) assert.fail("activation did not start");
+    await delay(10);
+  }
+  controller.abort();
+  await writeFile(join(f.dir, "ack"), "");
+  await rejected;
+  const calls = await f.calls();
+  const ack = calls.findIndex((c) => c.step === "activated");
+  assert.ok(ack > 0, "activation was acknowledged");
+  assert.equal(
+    calls.some((c) => c.step === "import"),
+    false,
+  );
+  assert.match(
+    calls[ack + 1].sql,
+    new RegExp("ALTER ROLE " + database + " NOLOGIN"),
+  );
+});

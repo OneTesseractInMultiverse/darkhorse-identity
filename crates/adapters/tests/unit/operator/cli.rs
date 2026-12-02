@@ -918,3 +918,22 @@ fn recovery_operations_have_separate_startup_and_admission_semantics() {
     assert!(begin.confirmed && super::super::command::requires_confirmation(&begin.command));
     assert_ne!(begin.command, managed.command);
 }
+
+#[test]
+fn recovery_verify_accepts_proof_stdin_without_mutation_confirmation() {
+    let verify = run(&["operator", "recovery", "verify", "--output", "json"]);
+    assert_eq!(verify.format, Format::Json);
+    assert!(!verify.confirmed && !verify.auth_stdin);
+    assert!(!super::super::command::requires_confirmation(
+        &verify.command
+    ));
+    assert_ne!(
+        verify.command,
+        run(&["operator", "recovery", "begin"]).command
+    );
+    assert_eq!(
+        verify.command,
+        run(&["operator", "recovery", "verify", "--yes"]).command
+    );
+    assert!(parse(&["operator", "recovery", "verify", "--auth-stdin"]).is_err());
+}
