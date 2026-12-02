@@ -220,6 +220,16 @@ unmaintained-package finding.
 
 ## Release advisory review
 
+### December 1, 2026 console lint dependencies
+
+ESLint now resolves `cross-spawn` 7.1.2 within its declared range. The three
+existing overrides for ESLint, its configuration array and the TypeScript
+parser now select `minimatch` 11.0.8. These dependencies run during console linting.
+Both releases satisfy the workspace's 24-hour minimum release age. A frozen
+offline install and console lint passed, and the strict pnpm audit reported zero
+findings across 357 dependencies. The qualification issue links the four upstream
+advisories and the hosted results. [Issue 49](https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/49).
+
 ### November 24, 2026 URL dependency update
 
 The Rust workspace now locks `url` 2.5.9, the first release that fixes the
