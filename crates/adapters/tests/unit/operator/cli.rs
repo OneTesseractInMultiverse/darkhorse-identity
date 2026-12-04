@@ -937,3 +937,22 @@ fn recovery_verify_accepts_proof_stdin_without_mutation_confirmation() {
     );
     assert!(parse(&["operator", "recovery", "verify", "--auth-stdin"]).is_err());
 }
+
+#[test]
+fn recovery_review_roles_accepts_detached_evidence_without_database_authentication() {
+    let Plan::Display(help) = parse(&["operator", "recovery", "--help"]).unwrap() else {
+        panic!("expected recovery help");
+    };
+    assert!(!help.contains("review-roles"));
+    let roles = run(&["operator", "recovery", "review-roles", "--output", "json"]);
+    assert_eq!(roles.format, Format::Json);
+    assert!(!roles.auth_stdin);
+    assert!(!super::super::command::requires_confirmation(
+        &roles.command
+    ));
+    assert_ne!(
+        roles.command,
+        run(&["operator", "recovery", "verify"]).command
+    );
+    assert!(parse(&["operator", "recovery", "review-roles", "--auth-stdin"]).is_err());
+}

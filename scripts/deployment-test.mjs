@@ -29,6 +29,7 @@ import {
   assertQuarantinedLogoutHistory,
 } from "./lib/logout-restore-fixture.mjs";
 import { requireQuarantine } from "./lib/restore-quarantine-fixture.mjs";
+import { seedRecoveryRoles } from "./lib/recovery-test-roles.mjs";
 import {
   checkReplacedRestore,
   qualifyRestore,
@@ -820,7 +821,7 @@ async function stoppedAccountChecks(settings, input, exec) {
     "t",
   );
 }
-async function archive(recovery) {
+async function archive(recovery, principal) {
   await compose(stack, ["stop", "edge", "api"], captured);
   for (const role of [
     "operator",
@@ -859,8 +860,10 @@ async function archive(recovery) {
   await stopped(stack);
   await sql(logoutRestoreFixture);
   await sql(restoreProbe);
+  const roles = await seedRecoveryRoles(query, principal);
   const logoutBefore = await readLogoutSnapshot(compose, stack, "darkhorse");
   const archive = await backup(stack);
+  await roles.withdrawAfterBackup();
   const auditCountsQuery =
     "SELECT (SELECT count(*) FROM principals),(SELECT count(*) FROM operator_catalog_audit),(SELECT count(*) FROM operator_catalog_detail_audit),(SELECT count(*) FROM operator_access_detail_audit),(SELECT count(*) FROM operator_application_audit),(SELECT count(*) FROM operator_client_audit),(SELECT count(*) FROM operator_client_secret_audit),(SELECT count(*) FROM operator_client_creation_audit),(SELECT count(*) FROM operator_client_secret_rotation_audit)";
   const lifecycleCountsQuery =
@@ -902,6 +905,7 @@ async function archive(recovery) {
     archive,
     bytes,
     query,
+    roles,
   );
   assertLogoutRestore(
     logoutBefore,
@@ -919,7 +923,7 @@ async function archive(recovery) {
   }
   await checkReplacedRestore(stack, admission, database, query);
   console.log(
-    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import, restored lifecycle/audit/logout history, sealed restore inspection and same-name replacement rejection passed.",
+    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import, restored lifecycle/audit/logout history, sealed restore inspection, read-only role review and same-name replacement rejection passed.",
   );
 }
 
@@ -1300,7 +1304,7 @@ async function main() {
   }
   await outages(client);
   await accounts({ principal, password });
-  await archive(recovery);
+  await archive(recovery, principal);
 }
 try {
   await main();

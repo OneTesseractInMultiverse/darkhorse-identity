@@ -96,6 +96,7 @@ pub async fn run(command: Command, auth_stdin: bool, locale: Locale) -> Result<O
                 serde_json::json!({"verified": true}),
             ))
         }
+        Command::RecoveryReviewRoles => Ok(Output::record(crate::recovery::review_roles()?)),
         Command::Bootstrap { stdin: false } => {
             cancellation::run(run_bootstrap(false, locale)).await
         }

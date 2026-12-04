@@ -9,6 +9,8 @@ use std::{
 };
 use uuid::Uuid;
 
+mod roles;
+
 const DEPLOYMENT: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const OPERATION: &str = "bbbbbbbb-bbbb-4bbb-9bbb-bbbbbbbbbbbb";
 const ISSUER: &str = "https://id.example:8443";

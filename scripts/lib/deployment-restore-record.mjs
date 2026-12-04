@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { link, lstat, open, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { syncDirectory } from "./deployment-recovery.mjs";
+import { canonicalRoleSnapshot } from "./deployment-role-snapshot.mjs";
 
 const uuidV4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -20,7 +21,7 @@ function positiveDecimal(value, maximum) {
   return /^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) <= maximum;
 }
 
-function recordBytes(identity) {
+function recordBytes(identity, snapshot) {
   if (
     !identity ||
     typeof identity !== "object" ||
@@ -46,8 +47,10 @@ function recordBytes(identity) {
   )
     throw new Error("Invalid restore completion identity.");
   // Fixed field order also lets verification reject duplicate keys and trailing bytes.
-  const record = { version: 1 };
+  const record = { version: snapshot === undefined ? 1 : 2 };
   for (const key of fields) record[key] = identity[key];
+  if (snapshot !== undefined)
+    record.role_snapshot = canonicalRoleSnapshot(snapshot);
   return Buffer.from(JSON.stringify(record) + "\n");
 }
 
@@ -88,8 +91,8 @@ export async function requireNoRestoreRecord(stack, operation) {
 // The coordinator holds the stack lock and calls this only after import and seal.
 // Never adopt a staged record on retry. A crash between link and unlink leaves
 // two names for the inode, which verification rejects.
-export async function publishRestoreRecord(stack, identity) {
-  const bytes = recordBytes(identity);
+export async function publishRestoreRecord(stack, identity, snapshot) {
+  const bytes = recordBytes(identity, snapshot);
   const path = await recordPath(stack, identity.operation);
   await requireAbsent(path);
   const pending = path + ".pending";
@@ -112,7 +115,7 @@ export async function publishRestoreRecord(stack, identity) {
 }
 
 export async function verifyRestoreRecord(stack, identity) {
-  const expected = recordBytes(identity);
+  const legacy = recordBytes(identity);
   const path = await recordPath(stack, identity.operation);
   await requireAbsent(path + ".pending");
   const flags =
@@ -132,8 +135,8 @@ export async function verifyRestoreRecord(stack, identity) {
     throw new Error("Unsafe protected restore completion record.");
   const mismatch =
     "Restore completion record does not match the verified identity.";
-  if (before.size !== BigInt(expected.length)) throw new Error(mismatch);
-  const actual = Buffer.alloc(expected.length);
+  if (before.size < 1n || before.size > 16_384n) throw new Error(mismatch);
+  const actual = Buffer.alloc(Number(before.size));
   for (let offset = 0; offset < actual.length;) {
     const { bytesRead } = await reader.read(
       actual,
@@ -144,8 +147,19 @@ export async function verifyRestoreRecord(stack, identity) {
     offset += bytesRead;
   }
   const after = await reader.stat({ bigint: true });
-  if (before.ctimeNs !== after.ctimeNs || !actual.equals(expected))
-    throw new Error(mismatch);
+  if (before.ctimeNs !== after.ctimeNs) throw new Error(mismatch);
+  let snapshot;
+  if (!actual.equals(legacy)) {
+    try {
+      const stored = JSON.parse(actual);
+      if (stored.version !== 2) throw new Error();
+      snapshot = canonicalRoleSnapshot(stored.role_snapshot);
+      if (!actual.equals(recordBytes(identity, snapshot))) throw new Error();
+    } catch {
+      throw new Error(mismatch);
+    }
+  }
   // Ensure the final unlink is durable even after interruption of the publisher.
   await syncDirectory(dirname(path));
+  return snapshot;
 }

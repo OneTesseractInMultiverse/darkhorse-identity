@@ -80,6 +80,11 @@ if (args.includes("ps")) {
     if (scenario === "occupied" && sql.includes("CREATE DATABASE")) process.exit(3);
     if (scenario === "existing-role" && sql.includes("CREATE ROLE")) process.exit(3);
     if (scenario === "unsealed" && sql.includes("REVOKE CONNECT ON DATABASE")) process.exit(3);
+  } else if (args.includes("-qAt") && role === db) {
+    const input = fs.readFileSync(0, "utf8");
+    log({step:"snapshot",sql:input});
+    if (scenario === "bad-snapshot") process.exit(3);
+    console.log("0|11|{}");
   } else {
     log({step:"probe", args});
     const host = args.includes("-h") ? "127.0.0.1" : "[local]";
@@ -113,8 +118,12 @@ if (args.includes("ps")) {
     },
   };
   return {
-    async restore() {
-      return restoreQuarantinedArchive(stack, paths, { signal });
+    async restore(scope = {}) {
+      return restoreQuarantinedArchive(
+        stack,
+        { ...paths, ...scope },
+        { signal },
+      );
     },
     async inspect() {
       const { inspectQuarantinedRestore } =
@@ -334,4 +343,58 @@ test("cancellation during LOGIN waits for its acknowledgement before revoking pr
     calls[ack + 1].sql,
     new RegExp("ALTER ROLE " + database + " NOLOGIN"),
   );
+});
+
+test("partial role scope fails before database provisioning", async (t) => {
+  const f = await fixture(t, "valid");
+  await assert.rejects(
+    f.restore({ principal: operation }),
+    /scope|principal|application/i,
+  );
+  assert.equal(
+    (await f.calls()).some((c) => c.step === "admin"),
+    false,
+  );
+});
+
+test("scoped capture uses the existing import window and only publishes after resealing", async (t) => {
+  const scope = {
+    principal: operation,
+    application: "32ef3d3d-6afe-4caf-bf72-3fffb2ac2be2",
+  };
+  for (const scenario of ["valid", "bad-snapshot"]) {
+    const f = await fixture(t, scenario);
+    if (scenario === "valid") {
+      assert.equal(await f.restore(scope), database);
+      const record = JSON.parse(
+        await readFile(
+          join(f.dir, `restore-complete-${operation}.json`),
+          "utf8",
+        ),
+      );
+      assert.deepEqual(record.role_snapshot, {
+        principal_id: scope.principal,
+        application_id: scope.application,
+        principal_revision: "0",
+        policy_revision: "11",
+        role_ids: [],
+      });
+      assert.equal(await f.inspect(), database);
+    } else {
+      await assert.rejects(f.restore(scope), /snapshot/);
+      assert.equal(
+        (await readdir(f.dir)).some((s) => s.startsWith("restore-complete-")),
+        false,
+      );
+    }
+    const steps = await f.calls();
+    const sample = steps.findIndex((c) => c.step === "snapshot");
+    const imported = steps.findIndex((c) => c.step === "import");
+    assert.ok(imported >= 0 && imported < sample);
+    assert.ok(
+      steps
+        .slice(sample + 1)
+        .some((c) => c.sql?.includes("REVOKE CONNECT ON DATABASE")),
+    );
+  }
 });

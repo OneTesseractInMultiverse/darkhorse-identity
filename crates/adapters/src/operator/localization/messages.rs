@@ -277,6 +277,9 @@ pub(in crate::operator) fn spanish(english: &str) -> Option<&'static str> {
         "Verify the signed request against the existing quarantine receipt." => {
             "Verificar que la solicitud firmada corresponda al comprobante de cuarentena existente."
         }
+        "Compare a supplied snapshot. Use make stack-recovery-review-roles to verify its origin." => {
+            "Comparar una instantánea proporcionada. Use make stack-recovery-review-roles para verificar su origen."
+        }
         "Recovery control denies startup." => "El control de recuperación impide el inicio.",
         "Recovery request denied." => "Solicitud de recuperación denegada.",
         "Recovery outcome uncertain." => "El resultado de la recuperación es incierto.",

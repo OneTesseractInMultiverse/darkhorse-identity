@@ -303,36 +303,43 @@ export async function beginRecovery(
   );
 }
 
-export async function verifyRecoveryAdmission(
-  stack,
-  { archiveSha256, request, signature },
-  options = {},
-) {
+function verifierImage(stack) {
   const image = stack.env.RECOVERY_VERIFY_IMAGE || stack.settings.image;
   if (!/^sha256:[a-f0-9]{64}$/.test(image))
     throw new Error(
       "Select a trusted, locally available immutable recovery image ID.",
     );
-  const proof = await recoveryProof(request, signature, archiveSha256);
+  return image;
+}
+
+async function nativeVerification(stack, command, input, options) {
   const result = await recoveryCommand(
     stack,
-    ["recovery-verify", "--output", "json", "operator", "recovery", "verify"],
-    proof.input,
+    ["recovery-verify", "--output", "json", "operator", "recovery", command],
+    input,
     {
       ...options,
-      env: { ...stack.env, DARKHORSE_STACK_VERIFY_IMAGE: image },
+      env: { ...stack.env, DARKHORSE_STACK_VERIFY_IMAGE: verifierImage(stack) },
       capture: true,
       acceptFailure: true,
     },
   );
-  if (result.code !== 0)
-    throw new Error("Recovery receipt verification failed.");
-  const acknowledgement = JSON.parse(result.stdout);
-  if (
-    acknowledgement?.schema_version !== 1 ||
-    acknowledgement.ok !== true ||
-    acknowledgement.data?.verified !== true
-  )
+  if (result.code === 0) {
+    const acknowledgement = JSON.parse(result.stdout);
+    if (acknowledgement?.schema_version === 1 && acknowledgement.ok === true)
+      return acknowledgement.data;
+  }
+}
+
+export async function verifyRecoveryAdmission(
+  stack,
+  { archiveSha256, request, signature },
+  options = {},
+) {
+  const proof = await recoveryProof(request, signature, archiveSha256);
+  const data = await nativeVerification(stack, "verify", proof.input, options);
+  if (!data) throw new Error("Recovery receipt verification failed.");
+  if (data.verified !== true)
     throw new Error("Missing verified quarantine receipt.");
   // Use the exact signed bytes accepted by the native process. The request file can change after verification.
   const { deployment, issuer, operation, archive_sha256 } = proof.binding;
@@ -345,4 +352,53 @@ export async function verifyRecoveryAdmission(
     throw new Error("Invalid verified recovery operation.");
   const proof_sha256 = createHash("sha256").update(proof.input).digest("hex");
   return { deployment, issuer, operation, archive_sha256, proof_sha256 };
+}
+
+export async function reviewRoleEvidence(
+  stack,
+  { approval, roleSignature },
+  admission,
+  snapshot,
+  options = {},
+) {
+  const bytes = await smallFile(approval, 12_288);
+  const signature = await smallFile(roleSignature, 64);
+  if (signature.length !== 64)
+    throw new Error("Expected a raw 64-byte role approval signature.");
+  const envelope = JSON.stringify({
+    evidence: utf8.decode(bytes),
+    signature: signature.toString("base64"),
+    snapshot,
+  });
+  if (Buffer.byteLength(envelope) > 32_768)
+    throw new Error("Role review input exceeds 32 KiB.");
+  const report = await nativeVerification(
+    stack,
+    "review-roles",
+    envelope,
+    options,
+  );
+  if (
+    !report ||
+    report.evidence_sha256 !==
+      createHash("sha256").update(bytes).digest("hex") ||
+    !["deployment", "issuer", "operation", "archive_sha256"].every(
+      (k) => report[k] === admission[k],
+    ) ||
+    ![
+      "principal_id",
+      "application_id",
+      "principal_revision",
+      "policy_revision",
+    ].every((k) => report[k] === snapshot[k]) ||
+    ![
+      "matching_role_ids",
+      "restored_only_role_ids",
+      "approved_only_role_ids",
+    ].every((k) => Array.isArray(report[k]) && report[k].length <= 128)
+  )
+    throw new Error(
+      "Role approval could not be verified for this restore and scope.",
+    );
+  return report;
 }

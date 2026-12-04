@@ -1,6 +1,9 @@
 //! Local recovery custody, independent of the archived database.
 mod control;
 mod proof;
+mod roles;
+
+pub(crate) use roles::review_roles;
 
 use control::Control;
 use darkhorse_application::recovery::{Action, Decision, Denied, decide};
@@ -68,15 +71,23 @@ impl LockedRequest {
     fn read_at(path: &Path, issuer: Option<&str>, input: impl Read) -> Result<Self, &'static str> {
         let issuer = issuer.ok_or(REQUEST_DENIED)?;
         let envelope = proof::Envelope::read(input).map_err(|_| REQUEST_DENIED)?;
+        Self::authenticate_at(path, issuer, |administrator, deployment| {
+            envelope.receipt(administrator, deployment, issuer)
+        })
+    }
+
+    fn authenticate_at(
+        path: &Path,
+        issuer: &str,
+        receipt_for: impl FnOnce(&[u8; 32], &str) -> Result<String, Denied>,
+    ) -> Result<Self, &'static str> {
         let dir = control::directory(path)
             .map_err(|_| REQUEST_DENIED)?
             .ok_or(REQUEST_DENIED)?;
         dir.try_lock().map_err(|_| REQUEST_DENIED)?;
         let state = Control::read(&dir, issuer).map_err(|_| REQUEST_DENIED)?;
         let administrator = state.administrator.as_ref().ok_or(REQUEST_DENIED)?;
-        let receipt = envelope
-            .receipt(administrator, &state.deployment, issuer)
-            .map_err(|_| REQUEST_DENIED)?;
+        let receipt = receipt_for(administrator, &state.deployment).map_err(|_| REQUEST_DENIED)?;
         Ok(Self {
             dir,
             state,
@@ -99,14 +110,14 @@ impl LockedRequest {
         self.sync()
     }
 
-    fn verify(self) -> Result<(), &'static str> {
+    fn verify(&self) -> Result<(), &'static str> {
         if self.decision(Action::Verify(&self.receipt))? != Decision::Confirm {
             return Err(REQUEST_DENIED);
         }
         self.sync()
     }
 
-    fn sync(self) -> Result<(), &'static str> {
+    fn sync(&self) -> Result<(), &'static str> {
         // A prior begin may have exited after rename. Sync under the same lock before acknowledging.
         self.dir.sync_all().map_err(|_| UNCERTAIN)
     }

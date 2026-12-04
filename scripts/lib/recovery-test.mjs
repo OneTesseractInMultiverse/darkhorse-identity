@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { run } from "./command.mjs";
 import { compose } from "./deployment-operations.mjs";
 import { assertNoRecoveryObjects } from "./recovery-test-restore.mjs";
+import { prepareRecoveryRoleReview } from "./recovery-test-roles.mjs";
 import {
   checkDamagedServingPermit,
   checkQuarantinedStarts,
@@ -293,6 +294,7 @@ export async function admitRecoveryFixture(
   archive,
   bytes,
   query,
+  roles,
 ) {
   await checkArchiveIsolation(stack, fixture, archive, bytes);
   const archivePath = join(archive, "database.dump");
@@ -427,11 +429,24 @@ export async function admitRecoveryFixture(
     await unlink(alteredPath);
   }
   await prepare(text);
+  const roleReview = await prepareRecoveryRoleReview(
+    fixture,
+    value,
+    roles,
+    (rolePaths) =>
+      make(stack, "stack-recovery-review-roles", {
+        RECOVERY_ARCHIVE: undefined,
+        RECOVERY_REQUEST: paths.RECOVERY_REQUEST,
+        RECOVERY_SIGNATURE: paths.RECOVERY_SIGNATURE,
+        ...rolePaths,
+      }),
+  );
   return {
     operation: value.operation,
     restore,
     inspect,
     checkInspectionSignature,
     checkReceipt,
+    roleReview,
   };
 }

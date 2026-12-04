@@ -512,6 +512,11 @@ override RECOVERY_ARCHIVE := $(value RECOVERY_ARCHIVE)
 override RECOVERY_REQUEST := $(value RECOVERY_REQUEST)
 override RECOVERY_SIGNATURE := $(value RECOVERY_SIGNATURE)
 override RECOVERY_VERIFY_IMAGE := $(value RECOVERY_VERIFY_IMAGE)
+override RECOVERY_REVIEW_PRINCIPAL := $(value RECOVERY_REVIEW_PRINCIPAL)
+override RECOVERY_REVIEW_APPLICATION := $(value RECOVERY_REVIEW_APPLICATION)
+override RECOVERY_ROLE_APPROVAL := $(value RECOVERY_ROLE_APPROVAL)
+override RECOVERY_ROLE_SIGNATURE := $(value RECOVERY_ROLE_SIGNATURE)
+export RECOVERY_REVIEW_PRINCIPAL RECOVERY_REVIEW_APPLICATION RECOVERY_ROLE_APPROVAL RECOVERY_ROLE_SIGNATURE
 export RECOVERY_PUBLIC_KEY RECOVERY_ARCHIVE RECOVERY_REQUEST RECOVERY_SIGNATURE RECOVERY_VERIFY_IMAGE
 .PHONY: stack-recovery-enroll stack-recovery-request stack-recovery-begin stack-recovery-restore stack-recovery-inspect
 stack-recovery-enroll: ## Compose: enroll the independent administrator's Ed25519 PUBLIC KEY PEM (RECOVERY_PUBLIC_KEY)
@@ -524,6 +529,9 @@ stack-recovery-restore: ## Compose: restore the admitted archive into a new quar
 	@$(NODE) scripts/deployment.mjs recovery-restore
 stack-recovery-inspect: ## Compose: verify a sealed restore with its original RECOVERY_REQUEST and RECOVERY_SIGNATURE
 	@$(NODE) scripts/deployment.mjs recovery-inspect
+.PHONY: stack-recovery-review-roles
+stack-recovery-review-roles: ## Compose: compare captured role assignments with a signed independent approval
+	@$(NODE) scripts/deployment.mjs recovery-review-roles
 stack-signing-status: ## Compose: inspect signing inventory using an explicit operator container
 	$(NODE) scripts/deployment.mjs operator "$(STACK)" signing-status
 stack-signing-generate: ## Compose: stage a signing key; requires REVISION, preserves publication wait

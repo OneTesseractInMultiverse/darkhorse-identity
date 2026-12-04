@@ -230,3 +230,53 @@ test("all operations require an owner-only stack directory and refuse a symlink 
     );
   }
 });
+
+test("a scoped completion binds one private snapshot, while older records remain inspectable", async () => {
+  await using temp = await fixture();
+  const stack = { directory: temp.path };
+  const snapshot = {
+    principal_id: identity.deployment,
+    application_id: identity.operation,
+    principal_revision: "0",
+    policy_revision: "9223372036854775807",
+    role_ids: [identity.operation],
+  };
+  await publishRestoreRecord(stack, identity, snapshot);
+  const stored = JSON.parse(await readFile(join(temp.path, fileName), "utf8"));
+  assert.equal(stored.version, 2);
+  assert.deepEqual(stored.role_snapshot, snapshot);
+  assert.deepEqual(await verifyRestoreRecord(stack, identity), snapshot);
+  await assert.rejects(
+    verifyRestoreRecord(stack, { ...identity, database_oid: "1" }),
+    /completion record/,
+  );
+  await using older = await fixture();
+  await publishRestoreRecord({ directory: older.path }, identity);
+  assert.equal(
+    await verifyRestoreRecord({ directory: older.path }, identity),
+    undefined,
+  );
+});
+
+test("a malformed role snapshot cannot be published or read as a scoped completion", async () => {
+  await using temp = await fixture();
+  const stack = { directory: temp.path };
+  const bad = {
+    principal_id: identity.operation,
+    application_id: identity.deployment,
+    principal_revision: "-2",
+    policy_revision: "0",
+    role_ids: [],
+  };
+  await assert.rejects(publishRestoreRecord(stack, identity, bad));
+  assert.deepEqual(await readdir(temp.path), []);
+  await writeFile(
+    join(temp.path, fileName),
+    JSON.stringify({ version: 2, ...identity, role_snapshot: bad }) + "\n",
+    { mode: 0o400 },
+  );
+  await assert.rejects(
+    verifyRestoreRecord(stack, identity),
+    /completion record/i,
+  );
+});

@@ -52,6 +52,29 @@ fn canonical_digest(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+pub(super) fn verify_signature(
+    administrator: &[u8; 32],
+    text: &str,
+    signature: &str,
+) -> Result<(), Denied> {
+    let signature = STANDARD.decode(signature).map_err(|_| Denied)?;
+    UnparsedPublicKey::new(&ED25519, administrator)
+        .verify(text.as_bytes(), &signature)
+        .map_err(|_| Denied)
+}
+
+pub(super) fn quarantine_receipt(
+    administrator: &[u8; 32],
+    operation: &str,
+    archive: &str,
+) -> Result<String, Denied> {
+    if !canonical_uuid(operation) || !canonical_digest(archive) {
+        return Err(Denied);
+    }
+    let fingerprint = crate::session_secret::hex(&Sha256::digest(administrator));
+    Ok(format!("quarantine-{operation}-{archive}-{fingerprint}"))
+}
+
 impl Envelope {
     pub(super) fn read(input: impl Read) -> Result<Self, Denied> {
         serde_json::from_slice(&bounded(input, MAX_ENVELOPE)?).map_err(|_| Denied)
@@ -63,24 +86,15 @@ impl Envelope {
         deployment: &str,
         issuer: &str,
     ) -> Result<String, Denied> {
-        let signature = STANDARD.decode(&self.signature).map_err(|_| Denied)?;
-        UnparsedPublicKey::new(&ED25519, administrator)
-            .verify(self.request.as_bytes(), &signature)
-            .map_err(|_| Denied)?;
+        verify_signature(administrator, &self.request, &self.signature)?;
         let req: Request = serde_json::from_str(&self.request).map_err(|_| Denied)?;
         if req.action != "darkhorse.recovery.begin.v1"
             || req.deployment != deployment
             || req.issuer != issuer
-            || !canonical_uuid(&req.operation)
-            || !canonical_digest(&req.archive_sha256)
             || req.archive_sha256 != self.archive_sha256
         {
             return Err(Denied);
         }
-        let fingerprint = crate::session_secret::hex(&Sha256::digest(administrator));
-        Ok(format!(
-            "quarantine-{}-{}-{fingerprint}",
-            req.operation, req.archive_sha256
-        ))
+        quarantine_receipt(administrator, &req.operation, &req.archive_sha256)
     }
 }

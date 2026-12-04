@@ -78,6 +78,9 @@ pub(super) enum Recovery {
     Begin,
     /// Verify the signed request against the existing quarantine receipt.
     Verify,
+    /// Compare a supplied snapshot. Use make stack-recovery-review-roles to verify its origin.
+    #[command(hide = true)]
+    ReviewRoles,
 }
 
 #[derive(Args)]

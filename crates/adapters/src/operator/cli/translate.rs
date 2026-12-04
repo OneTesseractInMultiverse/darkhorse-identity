@@ -58,6 +58,7 @@ fn operator(value: Operator) -> Result<Command, Failure> {
     Ok(match value {
         Operator::Recovery(Recovery::Begin) => Command::RecoveryBegin,
         Operator::Recovery(Recovery::Verify) => Command::RecoveryVerify,
+        Operator::Recovery(Recovery::ReviewRoles) => Command::RecoveryReviewRoles,
         Operator::Resource(ResourceCatalog::List { application, query }) => catalog(
             darkhorse_domain::operator_catalog::Target::Resources(application),
             query,

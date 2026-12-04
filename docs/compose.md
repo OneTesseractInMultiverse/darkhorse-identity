@@ -306,9 +306,74 @@ an older launcher has no completion record. Treat that target as unverified
 and retain it for independent review. The API and delivery workers stay offline
 after a successful import.
 
+### Compare restored application roles with a current approval
+
+A backup can contain a role withdrawn yesterday. To review one user's
+assignments in one application, collect the assignment IDs and revision
+numbers during the initial restore. Use the principal and application UUIDs
+from the directory. Add both to the usual restore command.
+
+```sh
+make stack-recovery-restore STACK=trial \
+  RECOVERY_ARCHIVE="$archive" RECOVERY_REQUEST="$request" RECOVERY_SIGNATURE="$signature" \
+  RECOVERY_REVIEW_PRINCIPAL="$principal" RECOVERY_REVIEW_APPLICATION="$application"
+```
+
+The import login reads the selected assignments in a read-only transaction
+before it closes. A successful import and seal bind this observation to the
+protected completion record. A missing principal or application, an unsupported
+schema, or more than 128 assignments prevents a scoped completion. An empty
+role set is valid for an existing principal and application. The current
+command captures one pair per restore. Earlier completions and restores
+performed without these options support `stack-recovery-inspect` only.
+
+Have the independent recovery administrator determine the **complete current
+role set** for this pair from the organization's entitlement records. A role
+retained in the archive is insufficient evidence of current approval. The
+administrator signs a UTF-8 JSON document containing these fields.
+
+| Field                                                 | Value                                                                                                                                        |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `action`                                              | `darkhorse.recovery.review-roles.v1`                                                                                                         |
+| `deployment`, `issuer`, `operation`, `archive_sha256` | Exact values from the admitted recovery request                                                                                              |
+| `principal_id`, `application_id`                      | The two selected UUIDs                                                                                                                       |
+| `approved_role_ids`                                   | Complete list of approved role UUIDs, up to 128 distinct entries. Use `[]` to approve none.                                                  |
+| `issued_at`, `expires_at`                             | Integer Unix seconds. The issue time must have arrived, the expiry must be in the future, and the signed interval may span at most 24 hours. |
+
+Use the enrolled Ed25519 key offline to sign the exact file bytes, including
+any final newline. Keep the private key outside the deployment. For example,
+on the signer's machine:
+
+```sh
+openssl pkeyutl -sign -rawin -inkey "$recovery_private_key" \
+  -in role-approval.json -out role-approval.sig
+```
+
+Return the approval and raw detached signature to the operator. With the
+deployment still quarantined, run:
+
+```sh
+make --silent stack-recovery-review-roles STACK=trial \
+  RECOVERY_REQUEST="$request" RECOVERY_SIGNATURE="$signature" \
+  RECOVERY_ROLE_APPROVAL=role-approval.json RECOVERY_ROLE_SIGNATURE=role-approval.sig
+```
+
+The JSON report lists roles present in both sets (`matching_role_ids`),
+assignments present only at restore (`restored_only_role_ids`), and approvals
+missing from that restore (`approved_only_role_ids`). It includes the observed
+principal and policy revisions and the SHA-256 digest of the exact approval
+bytes. The managed command establishes the source of the snapshot before
+running the comparison. Treat the report as private entitlement information.
+If approvals overlap, the administrator must confirm which decision is current.
+Failure to obtain or verify a current approval leaves the scope unresolved.
+
+This comparison concerns assignment IDs at import time. Evaluating current
+account status, role definitions and effective capabilities requires separate
+review. It changes no grants and leaves the API and delivery workers offline.
+
 ### Returning to service
 
-**Current support ends at inspection in quarantine.** A backup can predate a disabled account, a revoked client secret or a removed role. Restoring intact rows alone cannot establish who should have access today. Keep the original backup and its audit history intact.
+**Current support ends at inspection and scoped role comparison in quarantine.** A backup can predate a disabled account, a revoked client secret or a removed role. Restoring intact rows alone cannot establish who should have access today. Keep the original backup and its audit history intact.
 
 Darkhorse’s recovery design requires forced reauthentication and credential replacement. Reopening a deployment will require the following steps.
 
@@ -318,7 +383,7 @@ Darkhorse’s recovery design requires forced reauthentication and credential re
 4. Reconcile signing keys and their publication windows, rotate affected deployment credentials, and re-establish the limiter with its full recovery wait. Verify external objects and review queued notifications against current destinations before enabling delivery.
 5. Prove that a crash or retry at each stage leaves service closed, that pre-recovery credentials are denied, and that newly approved credentials receive only reconciled access. Record the recovery decision and its evidence outside the restored snapshot.
 
-Access reconciliation, credential replacement and the reopening procedure are pending implementation in [#33](https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/33). `stack-backup` produces the archive for inspection. Never restore over a serving database.
+Reconciliation beyond the scoped role comparison, credential replacement and the reopening procedure remain open in [#33](https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/33). `stack-backup` produces the archive for inspection. Never restore over a serving database.
 
 ## Rotation, migrations and upgrades
 

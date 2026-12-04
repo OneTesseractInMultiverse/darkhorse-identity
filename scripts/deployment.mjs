@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import {
   inspectQuarantinedRestore,
+  reviewRestoredRoles,
   restoreQuarantinedArchive,
 } from "./lib/deployment-recovery-restore.mjs";
 import { setupStack, loadStack } from "./lib/deployment-state.mjs";
@@ -32,6 +33,7 @@ async function main() {
       "recovery-begin",
       "recovery-restore",
       "recovery-inspect",
+      "recovery-review-roles",
     ].includes(mode)
   ) {
     if (name !== undefined)
@@ -39,7 +41,11 @@ async function main() {
         "Select the stack and recovery input files via the environment.",
       );
     const selected = process.env.STACK ?? "local";
-    const signal = ["recovery-restore", "recovery-inspect"].includes(mode)
+    const signal = [
+      "recovery-restore",
+      "recovery-inspect",
+      "recovery-review-roles",
+    ].includes(mode)
       ? interruption().signal
       : undefined;
     await withStackOperation(selected, mode, async () => {
@@ -59,9 +65,20 @@ async function main() {
           archive: process.env.RECOVERY_ARCHIVE,
           request: process.env.RECOVERY_REQUEST,
           signature: process.env.RECOVERY_SIGNATURE,
+          principal: process.env.RECOVERY_REVIEW_PRINCIPAL,
+          application: process.env.RECOVERY_REVIEW_APPLICATION,
+          approval: process.env.RECOVERY_ROLE_APPROVAL,
+          roleSignature: process.env.RECOVERY_ROLE_SIGNATURE,
         };
         if (mode === "recovery-begin") await beginRecovery(stack, files);
-        else if (mode === "recovery-inspect") {
+        else if (mode === "recovery-review-roles") {
+          const report = await reviewRestoredRoles(
+            { ...stack, signal },
+            files,
+            { signal },
+          );
+          console.log(JSON.stringify(report));
+        } else if (mode === "recovery-inspect") {
           const database = await inspectQuarantinedRestore(
             { ...stack, signal },
             files,

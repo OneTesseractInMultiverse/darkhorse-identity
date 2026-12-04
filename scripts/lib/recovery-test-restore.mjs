@@ -120,7 +120,14 @@ async function interruptImport(stack, restore, query, database, owner, record) {
 
 export async function qualifyRestore(
   stack,
-  { operation, restore, inspect, checkInspectionSignature, checkReceipt },
+  {
+    operation,
+    restore,
+    inspect,
+    checkInspectionSignature,
+    checkReceipt,
+    roleReview,
+  },
   query,
 ) {
   const compact = operation.replaceAll("-", "");
@@ -134,7 +141,8 @@ export async function qualifyRestore(
   await assertNoRecoveryObjects(query);
   const original = await query(source);
   assert.match(original, /^[1-9][0-9]*\|1$/);
-  await interruptImport(stack, restore, query, database, owner, record);
+  const scopedRestore = () => restore(roleReview.selectors);
+  await interruptImport(stack, scopedRestore, query, database, owner, record);
   await assert.rejects(lstat(record), { code: "ENOENT" });
   const incomplete = await inspect();
   assert.notEqual(incomplete.code, 0);
@@ -143,6 +151,7 @@ export async function qualifyRestore(
     incomplete.stderr,
     /Missing protected restore completion record\./,
   );
+  await roleReview.assertDenied("a failed import has no reviewable snapshot");
   await checkReceipt();
   await assertRestrictedRoles(query, database, owner, true);
   await assertQuarantineConnectionsDenied(compose, stack, database);
@@ -176,7 +185,7 @@ export async function qualifyRestore(
   await query(`DROP ROLE ${database}, ${owner}`);
   await assertNoRecoveryObjects(query);
 
-  const complete = await restore();
+  const complete = await scopedRestore();
   assert.equal(complete.code, 0, "fresh signed restore must succeed");
   assert.ok(
     complete.stdout.includes(database),
@@ -215,6 +224,10 @@ export async function qualifyRestore(
     "inspection must recover after revoking the fixture grants",
   );
   assert.equal(resealed.stdout, inspected.stdout);
+  await roleReview.qualify(database);
+  await assertRestrictedRoles(query, database, owner, true);
+  await assertQuarantineConnectionsDenied(compose, stack, database);
+  await checkQuarantinedStarts(stack);
   assert.notEqual(
     (await restore()).code,
     0,
@@ -237,7 +250,7 @@ export async function qualifyRestore(
 
 export async function checkReplacedRestore(
   stack,
-  { operation, inspect, checkReceipt },
+  { operation, inspect, checkReceipt, roleReview },
   database,
   query,
 ) {
@@ -267,6 +280,9 @@ export async function checkReplacedRestore(
   assert.match(
     replaced.stderr,
     /Restore completion record does not match the verified identity\./,
+  );
+  await roleReview.assertDenied(
+    "the comparison must refuse a same-name replacement",
   );
   assert.equal(await identity(database), replacementOid);
   assert.equal(await identity(saved), originalOid);

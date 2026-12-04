@@ -4,7 +4,14 @@ import { constants } from "node:fs";
 import { open, statfs, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { compose, stopped } from "./deployment-operations.mjs";
-import { verifyRecoveryAdmission } from "./deployment-recovery.mjs";
+import {
+  verifyRecoveryAdmission,
+  reviewRoleEvidence,
+} from "./deployment-recovery.mjs";
+import {
+  roleReviewScope,
+  readQuarantinedRoleSnapshot,
+} from "./deployment-role-snapshot.mjs";
 import { requireRestoreIsolation } from "./deployment-recovery-access.mjs";
 
 import {
@@ -242,9 +249,14 @@ COMMIT;`,
   }
 }
 
-async function importAndSeal(stack, database, owner, fd, signal, options) {
-  // Observe the bounded activation and closure even if Docker's client is interrupted.
-  const finishEvenIfCancelled = { ...options, signal: undefined };
+async function activateAndImport(
+  stack,
+  database,
+  owner,
+  fd,
+  signal,
+  finishEvenIfCancelled,
+) {
   try {
     signal?.throwIfAborted();
     await administrativeSql(
@@ -259,6 +271,38 @@ async function importAndSeal(stack, database, owner, fd, signal, options) {
     throw new Error(
       `Quarantine import failed. Database ${database} is retained for inspection.`,
     );
+  }
+}
+
+async function importAndSeal(
+  stack,
+  database,
+  owner,
+  fd,
+  signal,
+  options,
+  scope,
+) {
+  // Observe the bounded activation and closure even if Docker's client is interrupted.
+  const finishEvenIfCancelled = { ...options, signal: undefined };
+  try {
+    await activateAndImport(
+      stack,
+      database,
+      owner,
+      fd,
+      signal,
+      finishEvenIfCancelled,
+    );
+    if (scope) {
+      const observation = await readQuarantinedRoleSnapshot(
+        stack,
+        database,
+        scope,
+        options,
+      );
+      return { ...scope, ...observation };
+    }
   } finally {
     try {
       await administrativeSql(
@@ -279,10 +323,11 @@ async function importAndSeal(stack, database, owner, fd, signal, options) {
 // prevent retries from adopting an earlier, potentially incomplete import.
 export async function restoreQuarantinedArchive(
   stack,
-  { archive, request, signature },
+  { archive, request, signature, principal, application },
   options = {},
 ) {
   await stopped(stack);
+  const scope = roleReviewScope(principal, application);
   const signal = options.signal ?? stack.signal;
   return withArchiveSnapshot(
     stack.directory,
@@ -299,7 +344,15 @@ export async function restoreQuarantinedArchive(
       await requireRestoreIsolation(stack, database, options);
       const reserved = await reserveTarget(stack, database, options);
       await prepareTarget(stack, database, owner, options);
-      await importAndSeal(stack, database, owner, fd, signal, options);
+      const snapshot = await importAndSeal(
+        stack,
+        database,
+        owner,
+        fd,
+        signal,
+        options,
+        scope,
+      );
       const sealed = await readSealedRestoreIdentity(stack, database, options);
       if (
         sealed.system_identifier !== reserved.system_identifier ||
@@ -307,7 +360,7 @@ export async function restoreQuarantinedArchive(
       )
         throw new Error("Quarantine database identity changed during restore.");
       signal?.throwIfAborted();
-      await publishRestoreRecord(stack, { ...admission, ...sealed });
+      await publishRestoreRecord(stack, { ...admission, ...sealed }, snapshot);
       return database;
     },
   );
@@ -315,11 +368,7 @@ export async function restoreQuarantinedArchive(
 
 // Inspection verifies the original admission and the current database seal.
 // It never opens a session on the restored database.
-export async function inspectQuarantinedRestore(
-  stack,
-  { request, signature },
-  options = {},
-) {
+async function verifiedRestore(stack, { request, signature }, options = {}) {
   await stopped(stack);
   const admission = await verifyRecoveryAdmission(
     stack,
@@ -329,6 +378,22 @@ export async function inspectQuarantinedRestore(
   const { database } = targetNames(admission.operation);
   await requireRestoreIsolation(stack, database, options);
   const sealed = await readSealedRestoreIdentity(stack, database, options);
-  await verifyRestoreRecord(stack, { ...admission, ...sealed });
-  return database;
+  const snapshot = await verifyRestoreRecord(stack, {
+    ...admission,
+    ...sealed,
+  });
+  return { database, admission, snapshot };
+}
+
+export async function inspectQuarantinedRestore(stack, files, options = {}) {
+  return (await verifiedRestore(stack, files, options)).database;
+}
+
+export async function reviewRestoredRoles(stack, files, options = {}) {
+  const { admission, snapshot } = await verifiedRestore(stack, files, options);
+  if (!snapshot)
+    throw new Error(
+      "This restore has no captured role assignments for review.",
+    );
+  return reviewRoleEvidence(stack, files, admission, snapshot, options);
 }
