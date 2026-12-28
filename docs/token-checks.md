@@ -65,8 +65,8 @@ The body is capped at 4096 bytes and 16 pairs. Token text is capped at 2048 byte
 Duplicate parameters/authentication headers, body client authentication, query
 credentials, Origin and Cookie headers are rejected. These are backend endpoints,
 with no browser CORS support. The route group retains 16 concurrent admissions per
-replica and the transport deadline. It does not yet have a distributed token-route
-attempt budget. Discovery advertises only the implemented endpoints and Basic
+replica and the transport deadline. Only introspection also consumes the shared
+admission budgets described above. Discovery advertises only the implemented endpoints and Basic
 method. All outcomes use `no-store` and `Pragma: no-cache`.
 
 Introspection authenticates the client even for unknown or wrong-purpose token
@@ -86,7 +86,8 @@ client's state. Concurrent revocations write one audit event. Revocation covers 
 when the owned token has expired or its consent is no longer valid. The response
 contract follows [RFC 7009](https://www.rfc-editor.org/rfc/rfc7009.html#section-2).
 Revoking access does not retract an accepted ID token or terminate the identity
-browser session. Signed back-channel logout remains separate work.
+browser session. [Signed back-channel logout](backchannel-logout.md) signals
+session termination separately.
 
 ```mermaid
 flowchart TD
@@ -109,6 +110,11 @@ binding, then locks its code and access record in that order. It rechecks curren
 client/application revisions, live original browser session and credential epoch,
 and the current consent row. Token time validity is checked after those potentially
 blocking reads. UserInfo reads the approved profile fields in the same transaction.
+
+Client introspection and revocation recheck the client secret against the primary
+clock after all potentially blocking work, immediately before commit. A secret
+that expires during a lock wait causes HTTP 401. The server discards any pending
+response and rolls back both a tentative revocation and its audit event.
 
 Registration and directory mutations acquire the security state lock first.
 Revocation takes the code update lock before changing access state. Checks use the

@@ -214,6 +214,67 @@ async fn unknown_issuer_expired_or_unavailable_authority_never_becomes_active() 
 }
 
 #[tokio::test]
+async fn client_expiry_during_a_code_lock_wait_denies_introspection_and_revocation() {
+    let (db, signer) = setup().await;
+    let token = issue(&db, &signer, &["openid"], [3; 32]).await;
+    let digest = material::digest(&token.access, Purpose::Access).unwrap();
+    let mut blocker = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT digest FROM authorization_codes FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE oauth_client_secrets SET expires_ms=floor(extract(epoch FROM clock_timestamp())*1000)::bigint+1500")
+        .execute(&db.pool).await.unwrap();
+    let reader = db.store.clone();
+    let writer = db.store.clone();
+    let inspection = tokio::spawn(async move {
+        reader
+            .introspect(request(Some(digest)), ISSUER)
+            .await
+            .map(|_| ())
+    });
+    let revocation =
+        tokio::spawn(async move { writer.revoke(request(Some(digest)), ISSUER).await });
+    let mut waiting = false;
+    for _ in 0..100 {
+        waiting = sqlx::query_scalar::<_, bool>(
+            "SELECT count(*)=2 FROM pg_stat_activity WHERE datname=current_database()
+             AND wait_event_type='Lock' AND query LIKE 'SELECT * FROM authorization_codes%'",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        if waiting {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        waiting,
+        "both authenticated operations must reach the code lock"
+    );
+    sqlx::query("SELECT pg_sleep(GREATEST(0,(expires_ms-floor(extract(epoch FROM clock_timestamp())*1000)::bigint)::double precision/1000)+0.02) FROM oauth_client_secrets")
+        .execute(&db.pool).await.unwrap();
+    blocker.rollback().await.unwrap();
+    let results = (inspection.await.unwrap(), revocation.await.unwrap());
+    assert_eq!(
+        results,
+        (Err(Error::InvalidClient), Err(Error::InvalidClient))
+    );
+    assert!(db.store.userinfo(digest, ISSUER).await.is_ok());
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM token_audit WHERE event='access_revoked'"
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap(),
+        0
+    );
+    db.store.close().await;
+}
+
+#[tokio::test]
 async fn readers_wait_for_in_flight_revocation_and_new_checks_observe_commit() {
     let (db, signer) = setup().await;
     let token = issue(&db, &signer, &["openid"], [3; 32]).await;

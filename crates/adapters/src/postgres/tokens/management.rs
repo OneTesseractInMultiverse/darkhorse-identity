@@ -24,7 +24,13 @@ impl TokenManagementStore for PostgresStore {
             )
             .await?;
             let active =
-                profiling::measure(Stage::ClientInspect, inspect(&mut tx, input, issuer)).await?;
+                profiling::measure(Stage::ClientInspect, inspect(&mut tx, &input, issuer)).await?;
+            // The security fence cannot stop wall-clock expiry during a row lock wait.
+            profiling::measure(
+                Stage::ClientAuthenticate,
+                reads::client(&mut tx, input.client, input.secret),
+            )
+            .await?;
             profiling::measure(Stage::ClientCommit, tx.commit())
                 .await
                 .map_err(storage)?;
@@ -36,36 +42,37 @@ impl TokenManagementStore for PostgresStore {
         let mut tx = self.pool.begin().await.map_err(storage)?;
         authority::lock(&mut tx).await.map_err(storage)?;
         reads::client(&mut tx, input.client, input.secret).await?;
-        revoke(&mut tx, input, issuer).await?;
+        revoke(&mut tx, &input, issuer).await?;
+        reads::client(&mut tx, input.client, input.secret).await?;
         tx.commit().await.map_err(storage)?;
         Ok(())
     }
 }
 async fn inspect(
     tx: &mut Tx<'_>,
-    input: Management,
+    input: &Management,
     issuer: &str,
 ) -> Result<Option<ActiveToken>, Error> {
-    let Some(ManagedToken::Access(token)) = input.token else {
+    let Some(ManagedToken::Access(token)) = &input.token else {
         return Ok(None);
     };
-    match access::load(tx, token, issuer, Some(input.client)).await {
+    match access::load(tx, *token, issuer, Some(input.client)).await {
         Ok(stored) => Ok(Some(access::metadata(stored))),
         Err(Error::InvalidToken) => Ok(None),
         Err(error) => Err(error),
     }
 }
-async fn revoke(tx: &mut Tx<'_>, input: Management, issuer: &str) -> Result<(), Error> {
-    let Some(token) = input.token else {
+async fn revoke(tx: &mut Tx<'_>, input: &Management, issuer: &str) -> Result<(), Error> {
+    let Some(token) = &input.token else {
         return Ok(());
     };
     let token = match token {
         ManagedToken::Access(token) => token,
         ManagedToken::Refresh(token) => {
-            return refresh::revoke_token(tx, token, input.client, input.secret, issuer).await;
+            return refresh::revoke_token(tx, *token, input.client, input.secret, issuer).await;
         }
     };
-    let code_digest = match owned(tx, token, issuer, input.client).await {
+    let code_digest = match owned(tx, *token, issuer, input.client).await {
         Ok(code) => code,
         Err(Error::InvalidToken) => return Ok(()),
         Err(error) => return Err(error),
