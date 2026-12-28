@@ -8,6 +8,46 @@ fn material(n: u8) -> Material {
         digest: [n; 32],
     }
 }
+
+// Each disposable database has only these two redeemers. Pause the first
+// at its audit insert until the second is blocked by the first transaction.
+pub(super) async fn release_audit_after_contention(
+    db: &super::Database,
+    mut gate: sqlx::Transaction<'_, sqlx::Postgres>,
+) {
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "WITH waiting AS (
+                    SELECT pid, pg_blocking_pids(pid) AS blockers
+                    FROM pg_stat_activity
+                    WHERE datname=current_database() AND wait_event_type='Lock'
+                 )
+                 SELECT EXISTS (
+                    SELECT FROM waiting winner JOIN waiting loser
+                    ON winner.pid=ANY(loser.blockers)
+                    WHERE $1=ANY(winner.blockers)
+                 )",
+            )
+            .bind(gate_pid)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+            if waiting {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both redemptions must contend before the audit insert can commit");
+    gate.commit().await.unwrap();
+}
+
 #[tokio::test]
 async fn email_proof_is_live_owner_bound_single_use_and_audited() {
     let db = super::oidc::fixture().await;
@@ -40,11 +80,20 @@ async fn email_proof_is_live_owner_bound_single_use_and_audited() {
         db.store.verify_email([1; 32], [99; 32]).await,
         Err(Error::Invalid)
     );
-    let (a, b) = tokio::join!(
+    let mut gate = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE email_verification_audit IN SHARE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let (a, b, ()) = tokio::join!(
         db.store.verify_email([1; 32], [3; 32]),
-        db.store.verify_email([1; 32], [3; 32])
+        db.store.verify_email([1; 32], [3; 32]),
+        release_audit_after_contention(&db, gate)
     );
-    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    assert!(matches!(
+        (a, b),
+        (Ok(()), Err(Error::Invalid)) | (Err(Error::Invalid), Ok(()))
+    ));
     assert!(db.store.email_status([1; 32]).await.unwrap().verified);
     assert_eq!(
         db.store.verify_email([1; 32], [3; 32]).await,
@@ -56,11 +105,20 @@ async fn email_proof_is_live_owner_bound_single_use_and_audited() {
             .await
             .unwrap();
     assert_eq!(events, ["requested", "accepted", "verified"]);
-    let seed: Option<Vec<u8>> = sqlx::query_scalar("SELECT seed FROM email_verifications")
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-    assert!(seed.is_none());
+    let verified: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM email_verifications v
+         JOIN principals p ON p.id=v.principal_id
+         JOIN email_verification_audit a ON a.principal_id=p.id AND a.verification_id=v.id
+         WHERE p.id=$1 AND v.id=$2 AND v.consumed AND v.seed IS NULL
+           AND p.revision=1 AND p.credential_epoch=0 AND a.event='verified'
+           AND a.actor_session_id=v.actor_session_id AND a.occurred_ms=p.email_verified_ms",
+    )
+    .bind(uuid::Uuid::from_u128(1))
+    .bind(uuid::Uuid::from_u128(3))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(verified, 1);
     sqlx::query("UPDATE principals SET email='new@example.com',revision=revision+1")
         .execute(&db.pool)
         .await

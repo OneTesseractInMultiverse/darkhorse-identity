@@ -59,10 +59,12 @@ async fn onboarding_is_single_use_ordinary_verified_and_audited() {
         db.store.admit_invitation([99; 32], "new@example.com").await,
         Err(Error::Invalid)
     );
-    assert_eq!(
-        db.store.admit_invitation([3; 32], "new@example.com").await,
-        Ok(id)
-    );
+    for _ in 0..2 {
+        assert_eq!(
+            db.store.admit_invitation([3; 32], "new@example.com").await,
+            Ok(id)
+        );
+    }
     let job = db.store.claim_invitation().await.unwrap().unwrap();
     assert_eq!(job.id, id);
     assert_eq!(job.attempt, 1);
@@ -71,32 +73,61 @@ async fn onboarding_is_single_use_ordinary_verified_and_audited() {
         .finish_invitation(id, 1, DeliveryResult::Accepted)
         .await
         .unwrap();
-    let (a, b) = tokio::join!(
+    let mut gate = db.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE invitation_audit IN SHARE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let (a, b, ()) = tokio::join!(
         db.store
             .accept_invitation(id, [3; 32], profile(), credential(100)),
         db.store
-            .accept_invitation(id, [3; 32], profile(), credential(200))
+            .accept_invitation(id, [3; 32], profile(), credential(200)),
+        super::email_verification::release_audit_after_contention(&db, gate)
     );
-    assert_eq!(usize::from(a.is_ok()) + usize::from(b.is_ok()), 1);
+    let winner = match (a, b) {
+        (Ok(principal), Err(Error::Invalid)) if principal == super::id(100) => principal,
+        (Err(Error::Invalid), Ok(principal)) if principal == super::id(200) => principal,
+        results => panic!("expected one created account and one rejected proof, got {results:?}"),
+    };
     assert_eq!(
         db.store.admit_invitation([3; 32], "new@example.com").await,
         Err(Error::Invalid)
     );
-    let facts:(bool,bool,i64,i64)=sqlx::query_as("SELECT active,email_verified_ms IS NOT NULL,credential_epoch,revision FROM principals WHERE email_key='new@example.com'").fetch_one(&db.pool).await.unwrap();
-    assert_eq!(facts, (true, true, 0, 0));
+    for table in ["principals", "credentials", "password_credentials"] {
+        assert_eq!(super::count(&db, table).await, 2, "{table}");
+    }
+    assert_eq!(super::count(&db, "platform_administrators").await, 1);
+    let created: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM invitations i
+         JOIN principals p ON p.id=i.principal_id AND p.email_key=i.email_key
+         JOIN credentials c ON c.principal_id=p.id
+         JOIN password_credentials pc ON pc.credential_id=c.id
+         JOIN invitation_audit a ON a.invitation_id=i.id AND a.actor_id=p.id
+         WHERE i.id=$1 AND i.closed AND i.seed IS NULL AND i.hash_attempts=2
+           AND p.id=$2 AND p.email_key='new@example.com' AND p.active AND p.email_verified_ms IS NOT NULL
+           AND p.credential_epoch=0 AND p.revision=0 AND c.id=$3 AND a.event='created'",
+    )
+    .bind(uuid::Uuid::from_u128(id.as_u128()))
+    .bind(uuid::Uuid::from_u128(winner.as_u128()))
+    .bind(uuid::Uuid::from_u128(winner.as_u128() + 1000))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(created, 1);
+    let events: Vec<String> = sqlx::query_scalar("SELECT event FROM invitation_audit ORDER BY id")
+        .fetch_all(&db.pool)
+        .await
+        .unwrap();
     assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM platform_administrators")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM invitation_audit WHERE event='created'")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap(),
-        1
+        events,
+        [
+            "invited",
+            "hash_admitted",
+            "hash_admitted",
+            "accepted",
+            "created"
+        ]
     );
     assert!(db.store.invitations([1; 32]).await.unwrap()[0].closed);
     assert!(db.store.claim_invitation().await.unwrap().is_none());
