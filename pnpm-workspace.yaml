@@ -3,9 +3,9 @@ packages:
   - examples/*
 minimumReleaseAge: 1440
 overrides:
-  # GHSA-g3hv-75wg-m249; remove when these parents adopt patched minimatch.
-  "@eslint/config-array@0.23.5>minimatch": 11.0.8
-  "@typescript-eslint/typescript-estree@8.70.0>minimatch": 11.0.8
-  "eslint@10.10.0>minimatch": 11.0.8
+  # GHSA-3924-r96c-gp9w; remove when these parents adopt patched minimatch.
+  "@eslint/config-array@0.23.5>minimatch": 11.0.10
+  "@typescript-eslint/typescript-estree@8.70.0>minimatch": 11.0.10
+  "eslint@10.10.0>minimatch": 11.0.10
 onlyBuiltDependencies:
   - esbuild

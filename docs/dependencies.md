@@ -11,6 +11,21 @@ Application lockfiles are committed. Update dependencies in a reviewed change, r
 - **Caddy 2.11.4** supplies the pinned Alpine proxy image for [Compose qualification](compose.md). The derived image removes the executable's privileged-port capability. TLS keys and trust material arrive through explicit secret mounts. Its [host matcher](https://caddyserver.com/docs/caddyfile/matchers#host) and [fallback handler](https://caddyserver.com/docs/caddyfile/directives/handle) reject requests for other hostnames. The proxy contains no identity policy or application session logic.
 - **SvelteKit**, **Svelte**, **Tailwind CSS**, and **shadcn-svelte** provide the static TypeScript UI. Exact resolved versions are in `pnpm-lock.yaml`. The button and utility source were installed using shadcn-svelte CLI 1.6.1. Styling uses local system fonts, with no remote font requirement.
 
+## December security updates
+
+The December 28 audit of `7ab1b1c` reported eight Rust advisories, three yanked
+packages and five JavaScript advisories. [Issue #51](https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/51)
+tracks the resolutions. The server uses lettre 0.11.27, serde_json 1.0.157 and
+the serde, serde_core and serde_derive 1.0.230 family. SMTP still uses the
+existing Rustls transport with the same feature selection.
+
+The console toolchain resolves Vite 8.4.6, minimatch 11.0.10, semver 7.8.6,
+parse5 8.1.1 and postcss-selector-parser 7.2.1. The three scoped minimatch
+overrides retain the original parent restrictions. Remove each as its parent
+resolves a patched version with the minimum release age and audit checks in
+effect. Development servers should stay bound to loopback. The packaged UI
+consists of static assets.
+
 ## SvelteKit 3 migration
 
 The **2026-10-26** console toolchain uses SvelteKit **3.1.0**, Svelte **5.57.2**,
@@ -162,12 +177,12 @@ an independent cryptographic audit or license review.
 
 ## Email delivery
 
-**Lettre 0.11.24** (MIT) stays in the SMTP adapter. Defaults are disabled. The
+**Lettre 0.11.27** (MIT) stays in the SMTP adapter. Defaults are disabled. The
 selected features are `builder`, `smtp-transport`, `tokio1-rustls`, `ring`, and
 `webpki-roots`. There is no sendmail, tracing, connection pool or Boring TLS
 backend. SMTP uses implicit TLS with certificate and hostname validation. An
 optional explicit private CA adds a trust anchor. SHA-256, HMAC, OS entropy and
-zeroization reuse existing dependencies. [Pinned API](https://docs.rs/lettre/0.11.24/lettre/).
+zeroization reuse existing dependencies. [Pinned API](https://docs.rs/lettre/0.11.27/lettre/).
 
 The three published Lettre RustSec advisories were reviewed on 2026-09-19.
 The pinned version is outside their affected ranges: the Boring TLS hostname
