@@ -1,5 +1,5 @@
 //! Serving and recovery transitions for a single local deployment.
-use darkhorse_domain::identity::{ApplicationId, PrincipalId, RoleId};
+use darkhorse_domain::identity::{ApplicationId, CapabilityId, PrincipalId, RoleId};
 use std::collections::BTreeSet;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -42,10 +42,41 @@ pub struct ScopedRoles {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct RoleComparison {
-    pub matching: Vec<RoleId>,
-    pub restored_only: Vec<RoleId>,
-    pub approved_only: Vec<RoleId>,
+pub struct Comparison<T> {
+    pub matching: Vec<T>,
+    pub restored_only: Vec<T>,
+    pub approved_only: Vec<T>,
+}
+
+impl<T> Comparison<T> {
+    fn matches(&self) -> bool {
+        self.restored_only.is_empty() && self.approved_only.is_empty()
+    }
+}
+
+pub type RoleComparison = Comparison<RoleId>;
+
+fn compare_sets<T: Ord + Copy>(
+    approved: &[T],
+    restored: &[T],
+    limit: usize,
+) -> Result<Comparison<T>, Denied> {
+    if approved.len() > limit
+        || restored.len() > limit
+        || !restored.windows(2).all(|pair| pair[0] < pair[1])
+    {
+        return Err(Denied);
+    }
+    let approval: BTreeSet<_> = approved.iter().copied().collect();
+    if approval.len() != approved.len() {
+        return Err(Denied);
+    }
+    let snapshot: BTreeSet<_> = restored.iter().copied().collect();
+    Ok(Comparison {
+        matching: approval.intersection(&snapshot).copied().collect(),
+        restored_only: snapshot.difference(&approval).copied().collect(),
+        approved_only: approval.difference(&snapshot).copied().collect(),
+    })
 }
 
 /// Compare an authenticated complete approval to the restored assignment snapshot.
@@ -62,21 +93,59 @@ pub fn compare_roles(
         || approved.application != restored.application
         || !(issued_at..expires_at).contains(&now)
         || expires_at - issued_at > MAX_WINDOW_SECONDS
-        || approved.roles.len() > MAX_ROLES
-        || restored.roles.len() > MAX_ROLES
-        || !restored.roles.windows(2).all(|pair| pair[0] < pair[1])
     {
         return Err(Denied);
     }
-    let approval: BTreeSet<_> = approved.roles.iter().copied().collect();
-    if approval.len() != approved.roles.len() {
-        return Err(Denied);
+    compare_sets(&approved.roles, &restored.roles, MAX_ROLES)
+}
+
+pub struct ScopedAuthority {
+    pub scope: ScopedRoles,
+    pub principal_active: bool,
+    pub application_active: bool,
+    pub platform_administrator: bool,
+    pub role_capabilities: Vec<(RoleId, CapabilityId)>,
+}
+
+pub struct AuthorityComparison {
+    pub roles: RoleComparison,
+    pub role_capabilities: Comparison<(RoleId, CapabilityId)>,
+    pub authority_matches: bool,
+}
+
+/// Compare recorded facts, including disabled accounts. Equality never authorizes access.
+pub fn compare_authority(
+    approved: &ScopedAuthority,
+    restored: &ScopedAuthority,
+    issued_at: u64,
+    expires_at: u64,
+    now: u64,
+) -> Result<AuthorityComparison, Denied> {
+    const MAX_ROLE_CAPABILITIES: usize = 256;
+    let roles = compare_roles(&approved.scope, &restored.scope, issued_at, expires_at, now)?;
+    let role_capabilities = compare_sets(
+        &approved.role_capabilities,
+        &restored.role_capabilities,
+        MAX_ROLE_CAPABILITIES,
+    )?;
+    for side in [approved, restored] {
+        if side
+            .role_capabilities
+            .iter()
+            .any(|(role, _)| !side.scope.roles.contains(role))
+        {
+            return Err(Denied);
+        }
     }
-    let snapshot: BTreeSet<_> = restored.roles.iter().copied().collect();
-    Ok(RoleComparison {
-        matching: approval.intersection(&snapshot).copied().collect(),
-        restored_only: snapshot.difference(&approval).copied().collect(),
-        approved_only: approval.difference(&snapshot).copied().collect(),
+    let authority_matches = approved.principal_active == restored.principal_active
+        && approved.application_active == restored.application_active
+        && approved.platform_administrator == restored.platform_administrator
+        && roles.matches()
+        && role_capabilities.matches();
+    Ok(AuthorityComparison {
+        roles,
+        role_capabilities,
+        authority_matches,
     })
 }
 

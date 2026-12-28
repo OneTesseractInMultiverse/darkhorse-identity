@@ -416,3 +416,125 @@ process.exitCode = Number(process.env.EXIT_CODE);
   ])
     await assert.rejects(verify(hash, reply, code));
 });
+
+test("managed review rejects incomplete, inconsistent, oversized or disclosing verifier output", async (t) => {
+  const { reviewRoleEvidence } =
+    await import("../../lib/deployment-recovery.mjs");
+  await workspace(t);
+  const binding = {
+    deployment: "36bbbafc-04e7-4304-8e31-ce9e03d5e100",
+    issuer: origin,
+    operation: "1b009993-8434-412f-a5a7-8607d824aa20",
+    archive_sha256: "a".repeat(64),
+  };
+  const scope = {
+    principal_id: binding.operation,
+    application_id: binding.deployment,
+  };
+  const flags = {
+    principal_active: true,
+    application_active: true,
+    platform_administrator: false,
+  };
+  const revisions = { principal_revision: "0", policy_revision: "9" };
+  const snapshot = {
+    ...scope,
+    ...revisions,
+    ...flags,
+    role_ids: [],
+    role_capabilities: [],
+  };
+  const times = { issued_at: 123, expires_at: 456 };
+  const signed = JSON.stringify({
+    action: "darkhorse.recovery.review-roles.v2",
+    ...binding,
+    ...scope,
+    ...flags,
+    ...times,
+    approved_role_ids: [],
+    approved_role_capabilities: [],
+  });
+  const files = { approval: "approval", roleSignature: "signature" };
+  await writeFile(files.approval, signed);
+  await writeFile(files.roleSignature, Buffer.alloc(64));
+  await writeFile(
+    "docker",
+    `#!/usr/bin/env node
+let input="";
+for await(const chunk of process.stdin) input+=chunk;
+if(JSON.parse(input).snapshot.principal_active!==true) process.exit(2);
+process.stdout.write((await import("node:fs")).readFileSync("reply"));
+`,
+    { mode: 0o700 },
+  );
+  const report = {
+    ...binding,
+    ...scope,
+    ...times,
+    ...revisions,
+    evidence_sha256: createHash("sha256").update(signed).digest("hex"),
+    matching_role_ids: [],
+    restored_only_role_ids: [],
+    approved_only_role_ids: [],
+    restored_principal_active: true,
+    approved_principal_active: true,
+    restored_application_active: true,
+    approved_application_active: true,
+    restored_platform_administrator: false,
+    approved_platform_administrator: false,
+    matching_role_capabilities: [],
+    restored_only_role_capabilities: [],
+    approved_only_role_capabilities: [],
+    authority_matches: true,
+  };
+  const stack = {
+    args: [],
+    settings: { image },
+    env: { ...process.env, PATH: process.cwd() + ":" + process.env.PATH },
+  };
+  const review = async (data) => {
+    await writeFile(
+      "reply",
+      typeof data === "string"
+        ? data
+        : JSON.stringify({ schema_version: 1, ok: true, data }),
+    );
+    return reviewRoleEvidence(stack, files, binding, snapshot);
+  };
+  assert.deepEqual(await review(report), report);
+  // An unrelated, correctly hashed decision cannot describe this restore.
+  for (const mismatch of [
+    { application_id: binding.operation },
+    { principal_id: binding.deployment },
+    { archive_sha256: "b".repeat(64) },
+    { operation: binding.deployment },
+  ]) {
+    const wrong = JSON.stringify({ ...JSON.parse(signed), ...mismatch });
+    await writeFile(files.approval, wrong);
+    await assert.rejects(
+      review({
+        ...report,
+        evidence_sha256: createHash("sha256").update(wrong).digest("hex"),
+      }),
+      /could not be verified/,
+    );
+  }
+  await writeFile(files.approval, signed);
+  for (const invalid of [
+    { ...report, authority_matches: undefined },
+    { ...report, authority_matches: false },
+    { ...report, restored_principal_active: false },
+    { ...report, approved_platform_administrator: true },
+    { ...report, matching_role_ids: ["untrusted"] },
+    { ...report, matching_role_capabilities: [{}] },
+    { ...report, approved_only_role_capabilities: Array(257).fill({}) },
+    { ...report, private_value: "private-contents" },
+    "private-contents",
+    " ".repeat(150000) +
+      JSON.stringify({ schema_version: 1, ok: true, data: report }),
+  ])
+    await assert.rejects(review(invalid), (err) => {
+      assert.doesNotMatch(err.message, /private-contents/);
+      return true;
+    });
+});

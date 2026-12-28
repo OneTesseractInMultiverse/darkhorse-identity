@@ -4,7 +4,13 @@ import { startProcess } from "./process.mjs";
 export async function boundaryProcess(
   command,
   args,
-  { env, signal, timeoutMs = 25 * 60_000, maxBytes = 2 * 1024 * 1024 } = {},
+  {
+    env,
+    signal,
+    input = "",
+    timeoutMs = 25 * 60_000,
+    maxBytes = 2 * 1024 * 1024,
+  } = {},
 ) {
   if (signal?.aborted)
     return {
@@ -41,7 +47,7 @@ export async function boundaryProcess(
     command,
     args,
     env,
-    input: "",
+    input,
     stdout: (data) => capture(data, (text) => (stdout += text)),
     stderr: (data) => capture(data, (text) => (stderr += text)),
   });

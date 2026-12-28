@@ -258,6 +258,39 @@ test("a scoped completion binds one private snapshot, while older records remain
   );
 });
 
+test("a complete authority observation is versioned and cannot be downgraded", async () => {
+  await using temp = await fixture();
+  const stack = { directory: temp.path };
+  const id = (n) => "00000000-0000-0000-0000-" + n.toString().padStart(12, "0");
+  const snapshot = {
+    principal_id: identity.deployment,
+    application_id: identity.operation,
+    principal_revision: "9",
+    policy_revision: "10",
+    role_ids: Array.from({ length: 128 }, (_, i) => id(i + 1)),
+    principal_active: false,
+    application_active: true,
+    platform_administrator: true,
+    role_capabilities: Array.from({ length: 256 }, (_, i) => ({
+      role_id: id(1),
+      capability_id: id(i + 1),
+    })),
+  };
+  await publishRestoreRecord(stack, identity, snapshot);
+  const path = join(temp.path, fileName);
+  const stored = JSON.parse(await readFile(path, "utf8"));
+  assert.equal(stored.version, 3);
+  assert.deepEqual(await verifyRestoreRecord(stack, identity), snapshot);
+  await unlink(path);
+  await writeFile(path, JSON.stringify({ ...stored, version: 2 }) + "\n", {
+    mode: 0o400,
+  });
+  await assert.rejects(
+    verifyRestoreRecord(stack, identity),
+    /completion record/,
+  );
+});
+
 test("a malformed role snapshot cannot be published or read as a scoped completion", async () => {
   await using temp = await fixture();
   const stack = { directory: temp.path };

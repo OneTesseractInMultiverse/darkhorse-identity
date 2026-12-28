@@ -309,8 +309,9 @@ after a successful import.
 ### Compare restored application roles with a current approval
 
 A backup can contain a role withdrawn yesterday. To review one user's
-assignments in one application, collect the assignment IDs and revision
-numbers during the initial restore. Use the principal and application UUIDs
+assignments in one application, capture the account and application status,
+platform administrator membership, assignments, role-to-capability mappings
+and revision numbers during the initial restore. Use the principal and application UUIDs
 from the directory. Add both to the usual restore command.
 
 ```sh
@@ -322,25 +323,40 @@ make stack-recovery-restore STACK=trial \
 The import login reads the selected assignments in a read-only transaction
 before it closes. A successful import and seal bind this observation to the
 protected completion record. A missing principal or application, an unsupported
-schema, or more than 128 assignments prevents a scoped completion. An empty
+schema, a missing application binding, more than 128 assignments or more than
+256 role-to-capability pairs prevents a scoped completion. An empty
 role set is valid for an existing principal and application. The current
-command captures one pair per restore. Earlier completions and restores
-performed without these options support `stack-recovery-inspect` only.
+command captures one principal and application per restore. The original
+unscoped format supports inspection only. A role-only completion (version 2)
+still accepts the original `darkhorse.recovery.review-roles.v1` decision without
+status fields or capability pairs. New scoped completions (version 3) require
+a v2 approval. A role-only decision cannot downgrade a full observation.
 
-Have the independent recovery administrator determine the **complete current
-role set** for this pair from the organization's entitlement records. A role
+Have the independent recovery administrator determine the **current status and
+complete grants** for this pair from the organization's entitlement records. A role
 retained in the archive is insufficient evidence of current approval. The
 administrator signs a UTF-8 JSON document containing these fields.
 
-| Field                                                 | Value                                                                                                                                        |
-| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `action`                                              | `darkhorse.recovery.review-roles.v1`                                                                                                         |
-| `deployment`, `issuer`, `operation`, `archive_sha256` | Exact values from the admitted recovery request                                                                                              |
-| `principal_id`, `application_id`                      | The two selected UUIDs                                                                                                                       |
-| `approved_role_ids`                                   | Complete list of approved role UUIDs, up to 128 distinct entries. Use `[]` to approve none.                                                  |
-| `issued_at`, `expires_at`                             | Integer Unix seconds. The issue time must have arrived, the expiry must be in the future, and the signed interval may span at most 24 hours. |
+| Field                                                 | Value                                                                                                                                                                |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `action`                                              | `darkhorse.recovery.review-roles.v2`                                                                                                                                 |
+| `deployment`, `issuer`, `operation`, `archive_sha256` | Exact values from the admitted recovery request                                                                                                                      |
+| `principal_id`, `application_id`                      | The two selected UUIDs                                                                                                                                               |
+| `approved_role_ids`                                   | Complete list of approved role UUIDs, up to 128 distinct entries. Use `[]` to approve none.                                                                          |
+| `principal_active`, `application_active`              | Boolean decisions for the account and application, including disabled states                                                                                         |
+| `platform_administrator`                              | Boolean describing the principal’s independent platform membership. An application role does not grant this membership.                                              |
+| `approved_role_capabilities`                          | Complete array of up to 256 distinct objects with `role_id` and `capability_id` UUIDs. Every role must also appear in `approved_role_ids`. Use `[]` for no mappings. |
+| `issued_at`, `expires_at`                             | Integer Unix seconds. The issue time must have arrived, the expiry must be in the future, and the signed interval may span at most 24 hours.                         |
 
-Use the enrolled Ed25519 key offline to sign the exact file bytes, including
+For example, if the administrator retained the billing role but removed its
+refund capability, keep the role in `approved_role_ids` and omit the refund
+pair. A comparison of role IDs alone would miss this reduction. Include the
+full snapshot of assignments and mappings even for a disabled account so the
+review can detect privileges that would become available upon reactivation.
+
+Use canonical lowercase, non-nil UUIDs. The signed v2 document may occupy up to
+64 KiB. The complete verifier input, including the protected snapshot and JSON
+escaping, must fit in 128 KiB. Use the enrolled Ed25519 key offline to sign the exact file bytes, including
 any final newline. Keep the private key outside the deployment. For example,
 on the signer's machine:
 
@@ -367,9 +383,18 @@ running the comparison. Treat the report as private entitlement information.
 If approvals overlap, the administrator must confirm which decision is current.
 Failure to obtain or verify a current approval leaves the scope unresolved.
 
-This comparison concerns assignment IDs at import time. Evaluating current
-account status, role definitions and effective capabilities requires separate
-review. It changes no grants and leaves the API and delivery workers offline.
+The v2 report also shows each status twice, prefixed by `restored_` and
+`approved_`. The three `role_capabilities` arrays use the same matching,
+restored-only and approved-only grouping as the role IDs. The pairing matters
+when two roles grant the same capability. The command can succeed and report
+`authority_matches: false`. That result requires investigation. A true result
+means all compared facts agree, including when both sides say the account is
+disabled. It grants no permission to reopen service.
+
+The comparison covers identifiers and membership at import time. Review
+capability meanings, resource and scope bindings, application owners, callback
+addresses and credential ceilings separately. The command changes no grants
+and leaves the API and delivery workers offline.
 
 ### Returning to service
 

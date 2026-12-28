@@ -3,6 +3,8 @@ import { constants } from "node:fs";
 import { link, lstat, open, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { compose, stopped } from "./deployment-operations.mjs";
+import { boundaryProcess } from "./boundary-process.mjs";
+import { verifiedRoleReport } from "./deployment-role-report.mjs";
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const uuidV4 =
@@ -313,21 +315,37 @@ function verifierImage(stack) {
 }
 
 async function nativeVerification(stack, command, input, options) {
-  const result = await recoveryCommand(
-    stack,
-    ["recovery-verify", "--output", "json", "operator", "recovery", command],
-    input,
+  const result = await boundaryProcess(
+    "docker",
+    [
+      ...stack.args,
+      "run",
+      "--rm",
+      "--no-deps",
+      "-T",
+      "recovery-verify",
+      "--output",
+      "json",
+      "operator",
+      "recovery",
+      command,
+    ],
     {
-      ...options,
+      signal: options.signal ?? stack.signal,
+      input,
       env: { ...stack.env, DARKHORSE_STACK_VERIFY_IMAGE: verifierImage(stack) },
-      capture: true,
-      acceptFailure: true,
+      timeoutMs: 60_000,
+      maxBytes: 128 * 1024,
     },
   );
-  if (result.code === 0) {
+  if (result.code !== 0 || result.overflow || result.interrupted) return;
+  try {
     const acknowledgement = JSON.parse(result.stdout);
     if (acknowledgement?.schema_version === 1 && acknowledgement.ok === true)
       return acknowledgement.data;
+  } catch {
+    // Parse diagnostics may include private verifier output.
+    return;
   }
 }
 
@@ -361,7 +379,8 @@ export async function reviewRoleEvidence(
   snapshot,
   options = {},
 ) {
-  const bytes = await smallFile(approval, 12_288);
+  const extended = Object.hasOwn(snapshot, "role_capabilities");
+  const bytes = await smallFile(approval, extended ? 64 * 1024 : 12_288);
   const signature = await smallFile(roleSignature, 64);
   if (signature.length !== 64)
     throw new Error("Expected a raw 64-byte role approval signature.");
@@ -370,35 +389,13 @@ export async function reviewRoleEvidence(
     signature: signature.toString("base64"),
     snapshot,
   });
-  if (Buffer.byteLength(envelope) > 32_768)
-    throw new Error("Role review input exceeds 32 KiB.");
+  if (Buffer.byteLength(envelope) > (extended ? 128 : 32) * 1024)
+    throw new Error("Role review input exceeds the size limit.");
   const report = await nativeVerification(
     stack,
     "review-roles",
     envelope,
     options,
   );
-  if (
-    !report ||
-    report.evidence_sha256 !==
-      createHash("sha256").update(bytes).digest("hex") ||
-    !["deployment", "issuer", "operation", "archive_sha256"].every(
-      (k) => report[k] === admission[k],
-    ) ||
-    ![
-      "principal_id",
-      "application_id",
-      "principal_revision",
-      "policy_revision",
-    ].every((k) => report[k] === snapshot[k]) ||
-    ![
-      "matching_role_ids",
-      "restored_only_role_ids",
-      "approved_only_role_ids",
-    ].every((k) => Array.isArray(report[k]) && report[k].length <= 128)
-  )
-    throw new Error(
-      "Role approval could not be verified for this restore and scope.",
-    );
-  return report;
+  return verifiedRoleReport(report, admission, snapshot, bytes);
 }

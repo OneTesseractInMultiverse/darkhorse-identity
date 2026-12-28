@@ -84,7 +84,7 @@ if (args.includes("ps")) {
     const input = fs.readFileSync(0, "utf8");
     log({step:"snapshot",sql:input});
     if (scenario === "bad-snapshot") process.exit(3);
-    console.log("0|11|{}");
+    console.log("0|11|{}|t|t|f|{}");
   } else {
     log({step:"probe", args});
     const host = args.includes("-h") ? "127.0.0.1" : "[local]";
@@ -378,7 +378,12 @@ test("scoped capture uses the existing import window and only publishes after re
         principal_revision: "0",
         policy_revision: "11",
         role_ids: [],
+        principal_active: true,
+        application_active: true,
+        platform_administrator: false,
+        role_capabilities: [],
       });
+      assert.equal(record.version, 3);
       assert.equal(await f.inspect(), database);
     } else {
       await assert.rejects(f.restore(scope), /snapshot/);

@@ -821,7 +821,7 @@ async function stoppedAccountChecks(settings, input, exec) {
     "t",
   );
 }
-async function archive(recovery, principal) {
+async function archive(recovery) {
   await compose(stack, ["stop", "edge", "api"], captured);
   for (const role of [
     "operator",
@@ -860,7 +860,7 @@ async function archive(recovery, principal) {
   await stopped(stack);
   await sql(logoutRestoreFixture);
   await sql(restoreProbe);
-  const roles = await seedRecoveryRoles(query, principal);
+  const roles = await seedRecoveryRoles(query);
   const logoutBefore = await readLogoutSnapshot(compose, stack, "darkhorse");
   const archive = await backup(stack);
   await roles.withdrawAfterBackup();
@@ -1304,7 +1304,7 @@ async function main() {
   }
   await outages(client);
   await accounts({ principal, password });
-  await archive(recovery, principal);
+  await archive(recovery);
 }
 try {
   await main();

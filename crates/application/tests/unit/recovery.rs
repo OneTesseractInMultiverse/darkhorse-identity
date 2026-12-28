@@ -1,6 +1,6 @@
 use super::{Action, Decision, decide};
-use super::{RoleComparison, ScopedRoles, compare_roles};
-use darkhorse_domain::identity::{ApplicationId, PrincipalId, RoleId};
+use super::{RoleComparison, ScopedAuthority, ScopedRoles, compare_authority, compare_roles};
+use darkhorse_domain::identity::{ApplicationId, CapabilityId, PrincipalId, RoleId};
 
 #[test]
 fn a_serving_permit_allows_serving_or_a_new_fence() {
@@ -106,4 +106,76 @@ fn comparison_rejects_ambiguous_or_overlarge_sets_and_unordered_restored_rows() 
         assert!(compare_roles(&valid, &invalid, 100, 200, 150).is_err());
     }
     assert!(compare_roles(&valid, &scope(&[2, 1]), 100, 200, 150).is_err());
+}
+
+fn pair(role_id: u128, capability: u128) -> (RoleId, CapabilityId) {
+    (role(role_id), CapabilityId::from_u128(capability).unwrap())
+}
+
+fn authority(roles: &[u128], pairs: &[(u128, u128)]) -> ScopedAuthority {
+    ScopedAuthority {
+        scope: scope(roles),
+        principal_active: true,
+        application_active: true,
+        platform_administrator: false,
+        role_capabilities: pairs.iter().map(|&(r, c)| pair(r, c)).collect(),
+    }
+}
+
+#[test]
+fn unchanged_assignments_can_hide_capabilities_moved_between_roles() {
+    let approved = authority(&[2, 1], &[(2, 9), (1, 8), (2, 8), (1, 7)]);
+    let restored = authority(&[1, 2], &[(1, 8), (1, 9), (2, 7), (2, 8)]);
+    let result = compare_authority(&approved, &restored, 100, 200, 150).unwrap();
+    assert!(!result.authority_matches);
+    assert_eq!(result.roles.matching, [role(1), role(2)]);
+    let capabilities = result.role_capabilities;
+    assert_eq!(capabilities.matching, [pair(1, 8), pair(2, 8)]);
+    assert_eq!(capabilities.restored_only, [pair(1, 9), pair(2, 7)]);
+    assert_eq!(capabilities.approved_only, [pair(1, 7), pair(2, 9)]);
+}
+
+#[test]
+fn matching_authority_includes_each_status_and_even_roles_without_capabilities() {
+    let approved = authority(&[2, 1], &[(1, 8), (1, 7)]);
+    let mut restored = authority(&[1, 2], &[(1, 7), (1, 8)]);
+    let matches = |left: &ScopedAuthority, right: &ScopedAuthority| {
+        compare_authority(left, right, 100, 200, 150)
+            .unwrap()
+            .authority_matches
+    };
+    assert!(matches(&approved, &restored));
+    restored.principal_active = false;
+    assert!(!matches(&approved, &restored));
+    assert!(matches(&restored, &restored));
+    restored.principal_active = true;
+    restored.application_active = false;
+    assert!(!matches(&approved, &restored));
+    restored.application_active = true;
+    restored.platform_administrator = true;
+    assert!(!matches(&approved, &restored));
+    assert!(!matches(&authority(&[1], &[]), &authority(&[], &[])));
+    assert!(!matches(&authority(&[], &[]), &authority(&[1], &[])));
+    assert!(matches(&authority(&[], &[]), &authority(&[], &[])));
+}
+
+#[test]
+fn authority_review_requires_fresh_evidence_and_complete_valid_pairs_on_each_side() {
+    let mut valid = authority(&[1], &[]);
+    valid.role_capabilities = (1..=256).map(|c| pair(1, c)).collect();
+    assert!(compare_authority(&valid, &valid, 100, 200, 150).is_ok());
+    assert!(compare_authority(&valid, &valid, 100, 200, 200).is_err());
+    let mut too_many = authority(&[1], &[]);
+    too_many.role_capabilities = (1..=257).map(|c| pair(1, c)).collect();
+    for invalid in [
+        too_many,
+        authority(&[1], &[(1, 8), (1, 8)]),
+        authority(&[2], &[(1, 8)]),
+        authority(&[1, 1], &[]),
+    ] {
+        assert!(compare_authority(&invalid, &valid, 100, 200, 150).is_err());
+        assert!(compare_authority(&valid, &invalid, 100, 200, 150).is_err());
+    }
+    let unordered = authority(&[1], &[(1, 8), (1, 7)]);
+    assert!(compare_authority(&valid, &unordered, 100, 200, 150).is_err());
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  canonicalAuthoritySnapshot,
   canonicalRoleSnapshot,
   readQuarantinedRoleSnapshot,
   roleReviewScope,
@@ -22,7 +23,26 @@ const values = {
   role_ids: roles.slice(0, 2),
 };
 const record = { ...scope, ...values };
-const row = (ids) => `0|9223372036854775807|{${ids.join(",")}}\n`;
+const capabilities = Array.from({ length: 257 }, (_, i) => ({
+  role_id: roles[0],
+  capability_id:
+    "dddd0000-0000-0000-0000-" + (i + 1).toString(16).padStart(12, "0"),
+}));
+const authority = {
+  principal_active: false,
+  application_active: true,
+  platform_administrator: true,
+  role_capabilities: [
+    capabilities[0],
+    capabilities[1],
+    { ...capabilities[0], role_id: roles[1] },
+  ],
+};
+const expanded = { ...record, ...authority };
+const row = (ids, pairs = [], flags = "f|t|t") =>
+  `0|9223372036854775807|{${ids.join(",")}}|${flags}|{${pairs
+    .map(({ role_id, capability_id }) => role_id + ":" + capability_id)
+    .join(",")}}\n`;
 const response = (stdout) => async () => ({ code: 0, stdout });
 
 test("an omitted scope skips review, while a supplied scope needs two canonical non-nil UUIDs", () => {
@@ -49,6 +69,56 @@ test("the protected record has a stable field order and owns its role list", () 
   assert.deepEqual(Object.keys(normalized), Object.keys(record));
   assert.deepEqual(normalized, record);
   assert.notEqual(normalized.role_ids, input.role_ids);
+});
+
+test("authority records own both lists and preserve membership independently of active state", () => {
+  const input = Object.fromEntries(Object.entries(expanded).reverse());
+  input.role_capabilities = authority.role_capabilities.map(
+    ({ role_id, capability_id }) => ({ capability_id, role_id }),
+  );
+  for (const normalize of [canonicalRoleSnapshot, canonicalAuthoritySnapshot]) {
+    const output = normalize(input);
+    assert.equal(JSON.stringify(output), JSON.stringify(expanded));
+    assert.notEqual(output.role_ids, input.role_ids);
+    assert.notEqual(output.role_capabilities, input.role_capabilities);
+    assert.notEqual(output.role_capabilities[0], input.role_capabilities[0]);
+  }
+  assert.throws(() => canonicalAuthoritySnapshot(record), /snapshot/i);
+});
+
+test("authority records reject partial flags, extra fields, and invalid or unrelated pairs", () => {
+  const [first, second, third] = authority.role_capabilities;
+  const invalid = [
+    { ...expanded, version: 3 },
+    { ...expanded, principal_revision: 1 },
+    { ...expanded, role_ids: [] },
+    ...Object.keys(authority).map((key) => {
+      const partial = { ...expanded };
+      delete partial[key];
+      return partial;
+    }),
+    { ...expanded, principal_active: 0 },
+    { ...expanded, application_active: "true" },
+    { ...expanded, platform_administrator: null },
+    ...[
+      null,
+      {},
+      [null],
+      [[first.role_id, first.capability_id]],
+      [{ ...first, role_id: roles[2] }],
+      [{ ...first, capability_id: nil }],
+      [{ ...first, capability_id: first.capability_id.toUpperCase() }],
+      [{ ...first, application_id: application }],
+      [first, first],
+      [second, first],
+      [third, first],
+      capabilities,
+    ].map((role_capabilities) => ({ ...expanded, role_capabilities })),
+  ];
+  for (const value of invalid) {
+    assert.throws(() => canonicalRoleSnapshot(value), /snapshot/i);
+    assert.throws(() => canonicalAuthoritySnapshot(value), /snapshot/i);
+  }
 });
 
 test("records reject ambiguous fields, invalid fences, and noncanonical or unbounded assignments", () => {
@@ -81,17 +151,44 @@ test("records reject ambiguous fields, invalid fences, and noncanonical or unbou
   }
 });
 
-test("observations preserve 64-bit revisions and accept exactly zero through 128 assigned roles", async () => {
-  for (const role_ids of [[], values.role_ids, roles.slice(0, 128)]) {
+test("observations preserve 64-bit revisions and accept up to 128 roles and 256 pairs together", async () => {
+  for (const [role_ids, role_capabilities] of [
+    [[], []],
+    [values.role_ids, []],
+    [values.role_ids, authority.role_capabilities],
+    [roles.slice(0, 128), capabilities.slice(0, 256)],
+  ]) {
     const got = await readQuarantinedRoleSnapshot(
       {},
       database,
       scope,
       {},
-      response(row(role_ids)),
+      response(row(role_ids, role_capabilities)),
     );
-    assert.deepEqual(got, { ...values, role_ids });
+    assert.deepEqual(got, {
+      ...values,
+      ...authority,
+      role_ids,
+      role_capabilities,
+    });
   }
+  assert.deepEqual(
+    await readQuarantinedRoleSnapshot(
+      {},
+      database,
+      scope,
+      {},
+      response(row([], [], "t|f|f")),
+    ),
+    {
+      ...values,
+      role_ids: [],
+      principal_active: true,
+      application_active: false,
+      platform_administrator: false,
+      role_capabilities: [],
+    },
+  );
 });
 
 test("missing scope rows, ambiguous rows, oversized output, or bad projections cannot produce evidence", async () => {
@@ -102,12 +199,21 @@ test("missing scope rows, ambiguous rows, oversized output, or bad projections c
     row([nil]),
     row([roles[1], roles[0]]),
     row([roles[0], roles[0]]),
-    "1|2|\n",
-    "1|2|{}\n\n",
-    "1|2|{NULL}\n",
-    "-1|2|{}\n",
-    "1|9223372036854775808|{}\n",
-    row([]) + "x".repeat(9000),
+    "1|2|{}\n",
+    "1|2|{}|t|f|t|{}\n\n",
+    "1|2|{NULL}|t|f|t|{}\n",
+    "-1|2|{}|t|f|t|{}\n",
+    "1|9223372036854775808|{}|t|f|t|{}\n",
+    row([], [], "f|t|"),
+    row([], [], "t|true|t"),
+    row([], [], "0|t|t"),
+    row([], [capabilities[0]]),
+    row([roles[0]], capabilities),
+    row([roles[0]], [capabilities[0], capabilities[0]]),
+    row([roles[0]], [capabilities[1], capabilities[0]]),
+    row([roles[0]], [capabilities[0]]).replace(":", "::"),
+    row([roles[0]], [capabilities[0]]).replace("}\n", ":}\n"),
+    row([]) + "x".repeat(32_768),
   ]) {
     await assert.rejects(
       readQuarantinedRoleSnapshot({}, database, scope, {}, response(output)),
@@ -159,8 +265,17 @@ test("only the named operation's unprivileged socket login can run the read unde
     "applications",
     "security_state",
     "principal_roles",
-  ])
+    "platform_administrators",
+    "roles",
+    "role_applications",
+    "role_capabilities",
+    "capabilities",
+    "capability_applications",
+  ]) {
+    assert.ok(input.slice(0, guard).includes("ONLY public." + table), table);
+    assert.ok(input.slice(0, guard).includes("'" + table + "'"), table);
     assert.ok(select.includes("ONLY public." + table));
+  }
   for (const [column, id] of [
     ["p.id", principal],
     ["a.id", application],
@@ -170,6 +285,7 @@ test("only the named operation's unprivileged socket login can run the read unde
     assert.ok(select.includes(`${column} = '${id}'::pg_catalog.uuid`), column);
   }
   assert.match(select, /LIMIT 129\b/);
+  assert.match(select, /LIMIT 257\b/);
   assert.match(select, /LIMIT 2\b/);
 });
 

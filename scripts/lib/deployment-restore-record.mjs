@@ -47,10 +47,14 @@ function recordBytes(identity, snapshot) {
   )
     throw new Error("Invalid restore completion identity.");
   // Fixed field order also lets verification reject duplicate keys and trailing bytes.
-  const record = { version: snapshot === undefined ? 1 : 2 };
+  const record = { version: 1 };
   for (const key of fields) record[key] = identity[key];
-  if (snapshot !== undefined)
+  if (snapshot !== undefined) {
     record.role_snapshot = canonicalRoleSnapshot(snapshot);
+    record.version = Object.hasOwn(record.role_snapshot, "role_capabilities")
+      ? 3
+      : 2;
+  }
   return Buffer.from(JSON.stringify(record) + "\n");
 }
 
@@ -135,7 +139,7 @@ export async function verifyRestoreRecord(stack, identity) {
     throw new Error("Unsafe protected restore completion record.");
   const mismatch =
     "Restore completion record does not match the verified identity.";
-  if (before.size < 1n || before.size > 16_384n) throw new Error(mismatch);
+  if (before.size < 1n || before.size > 48n * 1024n) throw new Error(mismatch);
   const actual = Buffer.alloc(Number(before.size));
   for (let offset = 0; offset < actual.length;) {
     const { bytesRead } = await reader.read(
@@ -152,7 +156,7 @@ export async function verifyRestoreRecord(stack, identity) {
   if (!actual.equals(legacy)) {
     try {
       const stored = JSON.parse(actual);
-      if (stored.version !== 2) throw new Error();
+      if (![2, 3].includes(stored.version)) throw new Error();
       snapshot = canonicalRoleSnapshot(stored.role_snapshot);
       if (!actual.equals(recordBytes(identity, snapshot))) throw new Error();
     } catch {
