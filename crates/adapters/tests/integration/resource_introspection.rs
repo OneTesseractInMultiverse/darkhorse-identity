@@ -25,6 +25,7 @@ mod paused_fill;
 struct MemoryComputationCache {
     entries: Mutex<HashMap<(u128, [u8; 32]), ComputationCacheEntry>>,
     lookups: AtomicUsize,
+    hits: AtomicUsize,
     stores: AtomicUsize,
 }
 struct TestCacheLease;
@@ -38,7 +39,10 @@ impl AuthorizationComputationCache for MemoryComputationCache {
             self.lookups.fetch_add(1, Ordering::Relaxed);
             let index = (key.resource.as_u128(), key.token_digest);
             match self.entries.lock().unwrap().get(&index).cloned() {
-                Some(entry) => ComputationCacheLookup::new(Some(entry), None),
+                Some(entry) => {
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    ComputationCacheLookup::new(Some(entry), None)
+                }
                 None => ComputationCacheLookup::new(None, Some(Box::new(TestCacheLease))),
             }
         })
@@ -232,6 +236,29 @@ async fn cached_policy_rechecks_primary_revision_and_preserves_the_issuance_ceil
     }
     assert_eq!(cache.lookups.load(Ordering::Relaxed), 5);
     assert_eq!(cache.stores.load(Ordering::Relaxed), 3);
+
+    // A matching key, revision and context do not make an unreadable payload
+    // usable. Replace it from primary state, even without a miss lease.
+    let index = (target().resource.as_u128(), digest);
+    cache
+        .entries
+        .lock()
+        .unwrap()
+        .get_mut(&index)
+        .unwrap()
+        .payload = b"malformed".to_vec();
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .introspect_resource(check(), ISSUER)
+                .await
+                .unwrap()
+                .unwrap()
+                .capabilities,
+            read
+        );
+    }
+    assert_eq!(cache.stores.load(Ordering::Relaxed), 4);
     db.store.close().await;
 }
 
@@ -325,6 +352,8 @@ async fn late_old_cache_fill_cannot_restore_a_permission_after_a_newer_fill() {
 #[cfg(feature = "redis-tests")]
 #[tokio::test]
 async fn redis_cache_outage_keeps_postgres_introspection_authoritative() {
+    use darkhorse_application::tokens::{ManagedToken, Management, TokenManagementStore};
+
     let (db, secret, digest) = fixture().await;
     let settings =
         darkhorse_adapters::redis_configuration::load(envbind::MapEnvironment::from_pairs([
@@ -400,6 +429,7 @@ async fn redis_cache_outage_keeps_postgres_introspection_authoritative() {
     assert_eq!(after_reduction.capabilities, reduced);
     let unavailable = cache.outcomes();
     assert_eq!(unavailable.unavailable, 2);
+    assert_eq!(unavailable.stored, 1);
     assert_eq!(unavailable.store_failed, 0);
 
     redis_container("unpause").await;
@@ -410,7 +440,114 @@ async fn redis_cache_outage_keeps_postgres_introspection_authoritative() {
         .unwrap();
     assert_eq!(recovered.capabilities, reduced);
     assert!(cache.outcomes().stored >= 2);
+
+    // Model the missing key after eviction. Change both role and scope so the
+    // correct answer differs from either of the previously cached projections.
+    let before_eviction = cache.outcomes();
+    remove_fixture_projection(digest).await;
+    sqlx::raw_sql(
+        "INSERT INTO role_capabilities(role_id, capability_id)
+         VALUES ('00000000-0000-0000-0000-000000000080', '00000000-0000-0000-0000-000000000071');
+         DELETE FROM scope_capabilities WHERE capability_id='00000000-0000-0000-0000-000000000070';",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let current = std::collections::BTreeSet::from([CapabilityId::from_u128(0x71).unwrap()]);
+    for _ in 0..2 {
+        assert_eq!(
+            store
+                .introspect_resource(check(), ISSUER)
+                .await
+                .unwrap()
+                .unwrap()
+                .capabilities,
+            current
+        );
+    }
+    let refilled = cache.outcomes();
+    assert_eq!(refilled.miss, before_eviction.miss + 1);
+    assert_eq!(refilled.stored, before_eviction.stored + 1);
+    assert_eq!(refilled.hit, before_eviction.hit + 1);
+
+    // Revoking this credential leaves the refilled policy projection current.
+    // A verified Redis hit still requires a fresh primary token check.
+    let state = || {
+        sqlx::query_as::<_, (i64, bool, i64)>(
+            "SELECT s.policy_revision, t.revoked,
+                    (SELECT count(*) FROM token_audit WHERE event='access_revoked')
+             FROM security_state s CROSS JOIN access_tokens t WHERE s.singleton AND t.digest=$1",
+        )
+        .bind(digest.as_slice())
+        .fetch_one(&db.pool)
+    };
+    let (revision, revoked, audits) = state().await.unwrap();
+    assert!(!revoked);
+    db.store
+        .revoke(
+            Management {
+                client: super::oidc::request().client,
+                secret: [9; 32],
+                token: Some(ManagedToken::Access(digest)),
+            },
+            ISSUER,
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        assert!(
+            store
+                .introspect_resource(check(), ISSUER)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    let denied = cache.outcomes();
+    assert_eq!(denied.hit, refilled.hit + 2);
+    assert_eq!(denied.stored, refilled.stored);
+    remove_fixture_projection(digest).await;
+    assert!(
+        store
+            .introspect_resource(check(), ISSUER)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(cache.outcomes().miss, denied.miss + 1);
+    assert_eq!(cache.outcomes().stored, denied.stored);
+    assert_eq!(state().await.unwrap(), (revision, true, audits + 1));
     db.store.close().await;
+}
+
+// The adapter's runtime ACL cannot delete keys. Use the disposable fixture's
+// operator only for the single entry belonging to this freshly issued token.
+#[cfg(feature = "redis-tests")]
+async fn remove_fixture_projection(digest: [u8; 32]) {
+    use std::fmt::Write;
+    let mut key = format!(
+        "darkhorse:authorization:v1:{}:",
+        Uuid::from_u128(target().resource.as_u128())
+    );
+    for byte in digest {
+        write!(key, "{byte:02x}").unwrap();
+    }
+    let admin = std::env::var("DARKHORSE_REDIS_CACHE_ADMIN_URL").unwrap();
+    let removed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let mut connection = redis::Client::open(admin)
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap();
+        redis::cmd("DEL")
+            .arg(key)
+            .query_async::<u64>(&mut connection)
+            .await
+            .unwrap()
+    })
+    .await
+    .expect("fixture cache removal timed out");
+    assert_eq!(removed, 1, "expected the fixture's warm projection");
 }
 
 #[cfg(feature = "redis-tests")]
@@ -656,28 +793,37 @@ async fn every_committed_authority_reduction_is_checked_without_read_audit_write
         ),
     ] {
         let (db, secret, token) = fixture().await;
+        let cache = Arc::new(MemoryComputationCache::default());
+        let cached = db.store.clone().with_computation_cache(cache.clone());
         let audit:i64=sqlx::query_scalar("SELECT (SELECT count(*) FROM token_audit)+(SELECT count(*) FROM resource_registration_audit)").fetch_one(&db.pool).await.unwrap();
-        for _ in 0..3 {
-            assert!(
-                db.store
-                    .introspect_resource(probe(&secret, Some(token)), ISSUER)
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
-        }
-        sqlx::raw_sql(statement).execute(&db.pool).await.unwrap();
-        for _ in 0..3 {
-            let result = db
-                .store
-                .introspect_resource(probe(&secret, Some(token)), ISSUER)
-                .await;
-            if authentication_invalid {
-                assert!(matches!(result, Err(Error::InvalidClient)));
-            } else {
-                assert!(result.unwrap().is_none());
+        for store in [&db.store, &cached] {
+            for _ in 0..3 {
+                assert!(
+                    store
+                        .introspect_resource(probe(&secret, Some(token)), ISSUER)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    "before {statement}"
+                );
             }
         }
+        assert_eq!(cache.stores.load(Ordering::Relaxed), 1, "{statement}");
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 2, "{statement}");
+        sqlx::raw_sql(statement).execute(&db.pool).await.unwrap();
+        for store in [&db.store, &cached] {
+            for _ in 0..3 {
+                let result = store
+                    .introspect_resource(probe(&secret, Some(token)), ISSUER)
+                    .await;
+                if authentication_invalid {
+                    assert!(matches!(result, Err(Error::InvalidClient)), "{statement}");
+                } else {
+                    assert!(result.unwrap().is_none(), "{statement}");
+                }
+            }
+        }
+        assert_eq!(cache.hits.load(Ordering::Relaxed), 5, "{statement}");
         assert_eq!(sqlx::query_scalar::<_,i64>("SELECT (SELECT count(*) FROM token_audit)+(SELECT count(*) FROM resource_registration_audit)").fetch_one(&db.pool).await.unwrap(),audit);
         db.store.close().await;
     }

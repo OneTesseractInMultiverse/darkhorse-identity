@@ -3,7 +3,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 const MAX_CAPABILITIES: usize = 256;
 const MAX_ROLES: usize = 64;
-pub(super) const MAX_CACHE_BYTES: usize = 48 * 1024;
+const MAX_CACHE_BYTES: usize = 48 * 1024;
 
 #[derive(sqlx::FromRow, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -115,6 +115,15 @@ pub(super) fn assemble(
         scopes: selected,
         exposed,
     })
+}
+
+pub(super) fn cache_payload(row: &impl Serialize, can_fill: bool) -> Option<Vec<u8>> {
+    if !can_fill {
+        return None;
+    }
+    serde_json::to_vec(row)
+        .ok()
+        .filter(|bytes| bytes.len() <= MAX_CACHE_BYTES)
 }
 
 pub(super) fn cached(

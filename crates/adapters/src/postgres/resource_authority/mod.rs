@@ -69,7 +69,7 @@ pub(super) async fn plan(
     scopes: &[String],
     limit: Option<&CapabilitySet>,
 ) -> Result<IssuancePlan, Error> {
-    let policy = load(tx, principal, client, audience, scopes, limit).await?;
+    let (policy, _) = load(tx, principal, client, audience, scopes, limit, false).await?;
     plan_oauth(
         &policy.catalog,
         &policy.principal,
@@ -87,29 +87,14 @@ pub(in crate::postgres) async fn load(
     audience: &str,
     scopes: &[String],
     historical: Option<&CapabilitySet>,
-) -> Result<Policy, Error> {
+    can_fill: bool,
+) -> Result<(Policy, Option<Vec<u8>>), Error> {
     darkhorse_domain::tokens::profile(scopes, Some(audience))?;
     // Acquire the caller's security fence in an earlier SQL statement. Combining
     // it here could retain a snapshot from before a waiting writer committed.
     let row = read_projection(tx, principal, client, audience, scopes, historical).await?;
-    projection::assemble(&row, principal, client, scopes)
-}
-
-pub(in crate::postgres) async fn load_with_projection(
-    tx: &mut Tx<'_>,
-    principal: PrincipalId,
-    client: ClientId,
-    audience: &str,
-    scopes: &[String],
-    historical: Option<&CapabilitySet>,
-) -> Result<(Policy, Option<Vec<u8>>), Error> {
-    darkhorse_domain::tokens::profile(scopes, Some(audience))?;
-    let row = read_projection(tx, principal, client, audience, scopes, historical).await?;
     let policy = projection::assemble(&row, principal, client, scopes)?;
-    let serialized = serde_json::to_vec(&row)
-        .ok()
-        .filter(|bytes| bytes.len() <= projection::MAX_CACHE_BYTES);
-    Ok((policy, serialized))
+    Ok((policy, projection::cache_payload(&row, can_fill)))
 }
 
 pub(in crate::postgres) fn cached_projection(

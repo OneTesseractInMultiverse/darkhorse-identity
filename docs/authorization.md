@@ -76,8 +76,7 @@ An application-bound [personal API key](personal-api-keys.md) can hold several e
 
 The calling use case must authenticate the credential and load coherent, current authoritative principal, credential, and policy facts. New authorization checks after a revocation or permission reduction commits must use the new state. Cached positive decisions or stale replicas cannot satisfy that requirement. This module alone does not prove database consistency or close the race between an authorization check and a later protected write.
 
-Catalog validation happens when constructing a policy snapshot. Evaluation reuses immutable catalogs and indexed definitions. It visits supplied assignments, scopes, and capability sets without I/O. Planned cache adapters require fresh authoritative revision and status checks
-before reusing versioned computations. They must bound input sizes and policy sizes, avoid rebuilding a whole organization catalog for every request, and measure the full request path before claiming throughput or latency targets.
+Catalog validation happens when constructing a policy snapshot. Evaluation reuses immutable catalogs and indexed definitions. It visits supplied assignments, scopes, and capability sets without I/O.
 
 The PostgreSQL [resource issuance adapter](resource-issuance.md) now loads a bounded
 projection for the requested resource, principal assignments and registered scopes.
@@ -85,6 +84,20 @@ It calls `plan_oauth` under the primary security-state fence at consent, code
 issuance and redemption. The current persistence contract restricts clients to
 resources in their owning application. [Resource-server checks](resource-introspection.md)
 now reuse that projection and `effective_capabilities` under the same fence.
+
+The optional [Redis computation cache](redis.md) is disabled by default.
+When enabled, OAuth resource introspection reads a bounded, signed projection
+before opening the PostgreSQL transaction. It reuses the projection only when
+the primary policy revision and the full token, principal, client, resource,
+credential, scope and ceiling context match. Every check authenticates the
+caller, verifies current token, session and consent state, and evaluates expiry
+and effective capabilities under the primary fence.
+
+Bypass and cache misses load the same bounded policy from PostgreSQL. Bypass
+and misses without a cache fill lease skip serialization. Stale or malformed
+entries can be replaced from current primary state. Cache writes happen after
+commit and release of the database connection. The [performance results](performance.md)
+describe the limits of the available measurements.
 
 Object-level rules, such as which particular directory record a caller may edit, remain the consuming use case's responsibility. General capabilities do not bypass those rules.
 

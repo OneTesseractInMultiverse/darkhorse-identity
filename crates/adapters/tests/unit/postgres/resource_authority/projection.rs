@@ -135,9 +135,23 @@ fn invalid_projection_identifiers_epochs_and_bindings_fail_closed() {
 }
 
 #[test]
+fn policy_reads_without_a_fill_skip_serialization() {
+    struct UnexpectedSerialization;
+    impl Serialize for UnexpectedSerialization {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            panic!("a non-storing policy read must not serialize a projection");
+        }
+    }
+    assert!(cache_payload(&UnexpectedSerialization, false).is_none());
+    assert!(cache_payload(&fixture(), false).is_none());
+    assert!(cache_payload(&"x".repeat(MAX_CACHE_BYTES), true).is_none());
+}
+
+#[test]
 fn cached_projection_requires_bounded_valid_data_for_the_requested_resource() {
     let projection = fixture();
-    let payload = serde_json::to_vec(&projection).unwrap();
+    let payload = cache_payload(&projection, true).unwrap();
+    assert_eq!(payload, serde_json::to_vec(&projection).unwrap());
     assert!(
         cached(
             &payload,
