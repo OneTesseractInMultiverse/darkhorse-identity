@@ -155,6 +155,45 @@ suites still require separate evidence. Coverage qualification and independent r
 remain separate. Their evidence is still required at the
 affected boundary and before a production release.
 
+## Decisions before release
+
+The [implementation inventory](implementation-status.md) describes the code
+reviewed on December 28, 2026. The following contracts distinguish requirements
+from development defaults. A passing local exercise establishes only the tested
+behavior. Each outstanding choice belongs to an issue that can record its
+decision and acceptance evidence.
+
+### Required behavior
+
+- One deployment serves one organization. Confidential clients use the
+  [authorization code flow](provider.md) with exact registered redirects, S256
+  PKCE and `client_secret_basic` over TLS. Access and refresh tokens stay opaque.
+  [ID tokens](provider.md) and [Logout Tokens](backchannel-logout.md) are signed
+  protocol messages. An application authenticates a person with the former
+  and processes a session termination with the latter. Neither grants API access.
+- New checks after a committed access reduction must see the reduction. A cache
+  may accelerate policy computation only within this [freshness contract](architecture.md#consistency-assumptions).
+  The [worked examples](architecture.md#worked-authorization-examples) specify
+  outcomes for shared roles, permission changes, reactivation and refresh replay.
+- If failover cannot preserve an acknowledged revocation, keep service offline.
+  Fence the old primary and establish an authoritative history before accepting
+  requests. Restoring a backup requires independent administrator authority,
+  forced reauthentication and replacement of credentials before reopening.
+  A successful [quarantine comparison](architecture.md#managed-compose-recovery)
+  is insufficient for cutover.
+
+### Development defaults and remaining decisions
+
+| Area                           | Current behavior                                                                                                                                                        | Decision or evidence required                                                                                                                                                       | Owner                                                                                              |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| Enrollment and elevated access | One-time bootstrap, administrator invitations, password sign-in and fresh operator proof                                                                                | Select production step-up and emergency recovery. Require proof for the intended operation and test loss of the final administrator's credential.                                   | [#5][signin], [#13][lifecycle], [#22][passkeys], [#23][operator]                                   |
+| Identity and delegation        | Owners are contacts. Only explicit assignments grant access. Personal keys may be narrower and the deployment can prohibit new nonexpiring keys.                        | Decide whether the first release needs independent workload identities. Define delegated administration separately from ownership.                                                  | [#16][catalog], [#17][keys], [#25][accounts], [#26][commands]                                      |
+| Provider                       | Session-bound refresh is opt-in. A lost refresh response requires a new authorization flow. Only registered participating applications receive session-specific logout. | Qualify exact redirect handling, key overlap, replay, negative cases and logout with independent clients. Evaluate expiry and recovery triggers before expanding discovery.         | [#6][registration], [#7][discovery], [#8][exchange], [#9][checks], [#12][rotation], [#14][logout]  |
+| Profile data                   | Required first and last names, optional contact details, a 2,000-character bio limit and private S3-compatible media. UserInfo exposes only approved claims.            | Select supported storage deployments and qualify erasure and restoration before expanding disclosure.                                                                               | [#18][media]                                                                                       |
+| Recovery and operations        | A primary database supplies authority. Redis limiter uncertainty denies attempts. Managed Compose restores are quarantined.                                             | Define recovery time and data loss objectives, test old-primary fencing and limiter recovery, and decide audit retention and queue disposition.                                     | [#3][database], [#4][limiter], [#19][compose], [#20][cluster], [#27][runbooks], [#33][retention]   |
+| Capacity                       | Work and pools have per-process limits. Computation caching defaults to off.                                                                                            | Agree on arrival rates, concurrency, latency percentiles, error budgets and fleet connection limits. Compare cached and uncached runs under the same revocation and overload tests. | [#11][cache], [#32][contention]                                                                    |
+| Release governance             | Repository checks run on the source. Translation automation covers English and Spanish.                                                                                 | Choose a project license and supported platforms. Verify fork isolation, contributor enforcement, third-party notices and independent accessibility and language reviews.           | [#1][contracts], [#2][foundation], [#15][console], [#21][release], [#34][hosted], [#42][languages] |
+
 ## Open release gates
 
 | Gate                                                | Required evidence / remaining work                                                                                                                                                                                                                                                                                                                                                           |
@@ -172,3 +211,33 @@ limits. Sanitized results. Failures/skips. And links to open findings. Record
 workload/arrival assumptions for performance and restore points/key handling for
 recovery. Review artifact contents before publication. Revalidate affected evidence
 after changes. Do not publish a production claim with an unresolved gate.
+
+[contracts]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/1
+[foundation]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/2
+[database]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/3
+[limiter]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/4
+[signin]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/5
+[registration]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/6
+[discovery]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/7
+[exchange]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/8
+[checks]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/9
+[cache]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/11
+[rotation]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/12
+[lifecycle]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/13
+[logout]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/14
+[console]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/15
+[catalog]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/16
+[keys]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/17
+[media]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/18
+[compose]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/19
+[cluster]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/20
+[release]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/21
+[passkeys]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/22
+[operator]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/23
+[accounts]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/25
+[commands]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/26
+[runbooks]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/27
+[contention]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/32
+[retention]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/33
+[hosted]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/34
+[languages]: https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/42

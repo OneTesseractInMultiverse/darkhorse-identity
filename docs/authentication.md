@@ -4,7 +4,10 @@ Darkhorse verifies an active account's password and creates a Rust-owned browser
 session. That session supports the console and OIDC authorization. Authentication
 currently uses passwords only. Privileged MFA, password screening, operational
 qualification, and independent review remain release requirements.
-[Back-channel notification delivery](backchannel-logout.md) remains incomplete.
+[Back-channel logout](backchannel-logout.md#termination-contract) covers
+participating applications when a session ends explicitly, a login replaces a
+session, or an administrator revokes an account epoch. Expiry notifications
+remain outside this contract.
 
 ```mermaid
 sequenceDiagram
@@ -62,7 +65,9 @@ locks after password work. Future password-change and privilege-change workflows
 must advance the epoch/re-authenticate, and enqueue required logout delivery.
 This endpoint performs local session logout. The [session security page](sessions.md)
 lets a live owner view and end individual sessions, invalidating their
-associated code/access/refresh checks. Logout notification delivery is unfinished.
+associated code, access and refresh checks. A committed termination records
+the notification intent in PostgreSQL. Delivery runs asynchronously, so the
+browser response cannot confirm that each application removed its session.
 
 Credential failures return the same `401` body for unknown users, wrong passwords
 and inactive accounts. Both unknown and inactive accounts perform a policy-matched

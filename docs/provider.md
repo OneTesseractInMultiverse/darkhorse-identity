@@ -319,12 +319,16 @@ flood protection, production sizing and contention/load benchmarks remain releas
 work. Authenticated callers can still fill these shared quotas; anonymous traffic
 still incurs request parsing, cryptography and primary reads. This design prevents
 anonymous reservation of retained capacity, not general request-flood denial of
-service. Code, access-token, consent and audit retention need
-an operational policy. Expiry cleanup does not erase those records. Expired refresh families have [bounded cleanup](refresh-tokens.md#migration-and-maintenance).
-Other code and token records currently accumulate. Retention and sustained-load qualification are release
-requirements. Token HTTP admission is capped at 16 concurrent requests per replica
-with a 4096-byte body limit and the shared transport deadline. These are bounds,
-not a distributed token-endpoint abuse limiter or a measured throughput guarantee.
+service.
+
+[Bounded maintenance](identity-retention.md) removes expired legacy access
+tokens and expired authorization codes once their dependent credentials are
+gone. Refresh-bound access tokens follow [family cleanup](refresh-tokens.md#migration-and-maintenance).
+Sessions, consent and audit history still need retention policies. Token HTTP
+admission limits each replica to 16 concurrent requests, a 4096-byte body and
+the shared transport deadline. [Introspection](introspection-admission.md) also
+uses distributed budgets. Token exchange and revocation still need separate
+abuse controls and sustained-load qualification.
 
 During an upgrade, existing database-backed transactions remain usable for their
 original lifetime. Replace or drain every older replica: an older process can

@@ -145,7 +145,7 @@ Redis Open Source **8.10.1** is pinned by digest for independent cache and limit
 
 Redis 8 offers RSALv2, SSPLv1 and AGPLv3 licensing options. The project license/release decision remains separate and unresolved. Preserve applicable third-party notices when packaging the server. [Redis licenses](https://redis.io/legal/licenses/)
 
-Cache and limiter use separate instances/configuration, identities, memory policies, deadlines, and recovery behavior. PostgreSQL remains authoritative. New authorization checks after a revocation commit must observe authoritative state before reusing versioned computation. Cache absence/corruption must be a miss. Limiter uncertainty must reject affected attempts. Unit commands never provision Redis. Connection diagnostics do not grant admission. The shared limiter validates PostgreSQL authority before and after an atomic Redis charge. Computation acceleration remains future work.
+Cache and limiter use separate instances/configuration, identities, memory policies, deadlines, and recovery behavior. PostgreSQL remains authoritative. New authorization checks after a revocation commit must observe authoritative state before reusing versioned computation. Cache absence/corruption must be a miss. Limiter uncertainty must reject affected attempts. Unit commands never provision Redis. Connection diagnostics do not grant admission. The shared limiter validates PostgreSQL authority before and after an atomic Redis charge. The optional [computation cache](authorization.md) stores policy projections for resource introspection. It defaults to disabled pending comparative performance evidence.
 
 ## Browser authentication
 
