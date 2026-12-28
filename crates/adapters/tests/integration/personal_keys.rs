@@ -63,7 +63,7 @@ async fn personal_keys_snapshot_own_rights_and_terminal_revocation_across_connec
         secret,
         key: Some(digest(&key.secret).unwrap()),
     };
-    let replica = PostgresStore::from_pool(db.pool.clone());
+    let (replica, _) = independent_store(&db).await;
     let active = replica
         .introspect_key(probe(), super::tokens::ISSUER)
         .await
@@ -118,6 +118,7 @@ async fn personal_keys_snapshot_own_rights_and_terminal_revocation_across_connec
         service.create([0; 32], &input).await.err(),
         Some(Error::Unauthorized)
     );
+    replica.close().await;
     db.store.close().await;
 }
 
@@ -433,6 +434,14 @@ async fn personal_keys_account_epoch_and_resource_credentials_are_checked_live()
             .unwrap()
             .is_none()
     );
+    let (observer, _) = independent_store(&db).await;
+    assert!(
+        observer
+            .introspect_key(probe(), super::tokens::ISSUER)
+            .await
+            .unwrap()
+            .is_some()
+    );
     // Application ownership is contact metadata; another administrator permits this lifecycle exercise.
     insert_principal(&db, 2, true).await;
     db.store
@@ -440,7 +449,7 @@ async fn personal_keys_account_epoch_and_resource_credentials_are_checked_live()
         .await
         .unwrap();
     assert!(
-        db.store
+        observer
             .introspect_key(probe(), super::tokens::ISSUER)
             .await
             .unwrap()
@@ -451,7 +460,7 @@ async fn personal_keys_account_epoch_and_resource_credentials_are_checked_live()
         .await
         .unwrap();
     assert!(
-        db.store
+        observer
             .introspect_key(probe(), super::tokens::ISSUER)
             .await
             .unwrap()
@@ -464,6 +473,7 @@ async fn personal_keys_account_epoch_and_resource_credentials_are_checked_live()
             .err(),
         Some(Error::Unauthorized)
     );
+    observer.close().await;
     db.store.close().await;
 }
 fn request_for_revision(revision: u64) -> Request {
@@ -685,57 +695,152 @@ async fn personal_keys_unavailable_or_oversize_authority_never_becomes_an_active
     );
     db.store.close().await;
 }
+
+// A single-connection pool identifies the exact backend taking part in each race.
+async fn independent_store(db: &Database) -> (PostgresStore, i32) {
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*db.pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    (PostgresStore::from_pool(pool), pid)
+}
+
+async fn wait_for_blocker(db: &Database, waiter: i32, blocker: i32) {
+    use std::time::Duration;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar("SELECT $2::int = ANY(pg_blocking_pids($1))")
+                .bind(waiter)
+                .bind(blocker)
+                .fetch_one(&db.pool)
+                .await
+                .unwrap();
+            if blocked {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("backend {waiter} never waited for {blocker}"));
+}
+
+async fn assert_no_issuance(db: &Database) {
+    let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM credentials WHERE kind='personal_key'),
+                (SELECT count(*) FROM personal_keys),
+                (SELECT count(*) FROM personal_key_verifiers),
+                (SELECT count(*) FROM personal_key_grants),
+                (SELECT count(*) FROM personal_key_audit)",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0, 0, 0, 0));
+}
+
 #[tokio::test]
 async fn personal_keys_waiting_issuance_rechecks_committed_policy_and_session_revocation() {
     use darkhorse_application::personal_keys::Entropy;
     for revoke_session in [false, true] {
         let (db, _, _) = fixture().await;
         let input = request(&db, CapabilitySelection::All).await;
-        Store::preflight(&db.store, [1; 32], &input).await.unwrap();
+        let (issuer, issuer_pid) = independent_store(&db).await;
+        Store::preflight(&issuer, [1; 32], &input).await.unwrap();
         let mut writer = db.pool.begin().await.unwrap();
-        sqlx::query("SELECT singleton FROM security_state WHERE singleton FOR UPDATE")
-            .execute(&mut *writer)
-            .await
-            .unwrap();
-        let replica = db.store.clone();
-        let pending = tokio::spawn(async move {
-            Store::issue(
-                &replica,
-                [1; 32],
-                &input,
-                OsKeyEntropy.key().unwrap().verifier,
-            )
-            .await
-        });
-        for _ in 0..200 {
-            let waiting:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE 'SELECT singleton FROM security_state%FOR UPDATE')").fetch_one(&db.pool).await.unwrap();
-            if waiting {
-                break;
+        let writer_pid = sqlx::query_scalar(
+            "SELECT pg_backend_pid() FROM security_state WHERE singleton FOR UPDATE",
+        )
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+        let verifier = OsKeyEntropy.key().unwrap().verifier;
+        let (issued, ()) = tokio::join!(Store::issue(&issuer, [1; 32], &input, verifier), async {
+            wait_for_blocker(&db, issuer_pid, writer_pid).await;
+            if revoke_session {
+                sqlx::query("UPDATE browser_sessions SET revoked=true")
+                    .execute(&mut *writer)
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query("DELETE FROM role_capabilities")
+                    .execute(&mut *writer)
+                    .await
+                    .unwrap();
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert!(!pending.is_finished());
-        if revoke_session {
-            sqlx::query("UPDATE browser_sessions SET revoked=true")
-                .execute(&mut *writer)
-                .await
-                .unwrap();
-        } else {
-            sqlx::query("DELETE FROM role_capabilities")
-                .execute(&mut *writer)
-                .await
-                .unwrap();
-        }
-        writer.commit().await.unwrap();
+            writer.commit().await.unwrap();
+        });
         assert_eq!(
-            pending.await.unwrap().err(),
+            issued.err(),
             Some(if revoke_session {
                 Error::Unauthorized
             } else {
                 Error::Conflict
             })
         );
-        assert_eq!(total(&db).await, 0);
+        assert_no_issuance(&db).await;
+        issuer.close().await;
         db.store.close().await;
     }
+}
+
+#[tokio::test]
+async fn personal_keys_waiting_issuance_rechecks_epoch_after_committed_revoke_all() {
+    use darkhorse_application::personal_keys::Entropy;
+    let (db, _, _) = fixture().await;
+    let input = request(&db, CapabilitySelection::All).await;
+    let (issuer, issuer_pid) = independent_store(&db).await;
+    let (revoker, revoker_pid) = independent_store(&db).await;
+    Store::preflight(&issuer, [1; 32], &input).await.unwrap();
+    let verifier = OsKeyEntropy.key().unwrap().verifier;
+
+    // Pause the real revoke-all transaction after it takes the security fence.
+    // Release its target row only once issuance is waiting behind that writer.
+    let mut gate = db.pool.begin().await.unwrap();
+    let gate_pid =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM principals WHERE id=$1 FOR UPDATE")
+            .bind(Uuid::from_u128(1))
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap();
+    let (revoked, issued, ()) = tokio::join!(
+        revoker.change(id(1), 0, AccountAction::RevokeAll),
+        async {
+            wait_for_blocker(&db, revoker_pid, gate_pid).await;
+            Store::issue(&issuer, [1; 32], &input, verifier).await
+        },
+        async {
+            wait_for_blocker(&db, issuer_pid, revoker_pid).await;
+            gate.commit().await.unwrap();
+        }
+    );
+
+    assert_eq!(revoked.unwrap().unwrap().invalidated_epoch, Some(0));
+    assert_eq!(issued.err(), Some(Error::Unauthorized));
+    let account = issuer.account(id(1)).await.unwrap();
+    assert_eq!(account.status, AccountStatus::Active);
+    assert_eq!((account.revision, account.credential_epoch), (1, 1));
+    assert_eq!(
+        Store::list(&issuer, [1; 32], None).await.err(),
+        Some(Error::Unauthorized)
+    );
+    let evidence: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM security_audit WHERE principal_id=$1
+                 AND event='account.revoked' AND principal_revision=1 AND credential_epoch=1),
+                (SELECT count(*) FROM logout_account_intents WHERE principal_id=$1 AND credential_epoch=0)",
+    )
+    .bind(Uuid::from_u128(1))
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(evidence, (1, 1));
+    assert_no_issuance(&db).await;
+    issuer.close().await;
+    revoker.close().await;
+    db.store.close().await;
 }
