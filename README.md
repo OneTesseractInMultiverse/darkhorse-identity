@@ -7,9 +7,10 @@
 Darkhorse centralizes identity and access for one organization and its applications.
 Rust owns the server, protocol endpoints, sessions, background workers, and local CLI.
 SvelteKit supplies a static TypeScript console. PostgreSQL stores authoritative
-security state. Separate Redis services support shared attempt limits and cache isolation.
+security state. Separate Redis services enforce shared attempt limits and support
+an optional policy cache.
 
-**Development status:** Darkhorse has no qualified production release. The project
+**Darkhorse has no qualified production release.** The project
 license remains undecided. Read the [implementation status](docs/implementation-status.md),
 [release requirements](docs/release-readiness.md), and [third-party notices](docs/third-party-notices.md).
 
@@ -23,35 +24,41 @@ flowchart LR
     API["Protected resource server"] -->|Authenticated introspection| Edge
     Server --> DB[("PostgreSQL primary")]
     Server --> Limiter[("Redis attempt limiter")]
-    Server -.-> Cache[("Separate Redis cache service")]
+    Server -.-> Cache[("Redis policy cache")]
+    Server -.-> Logout["Registered HTTPS logout destinations"]
     Server -.-> Mail["Configured TLS SMTP service"]
     Server -.-> Objects["Private S3-compatible bucket"]
 ```
 
-The dashed edges describe optional facilities or reserved cache infrastructure.
-Redis does not supply positive authorization decisions. Each new authorization
-check reads current primary state, including committed revocation and permission changes.
+The dashed edges describe optional integrations. Resource introspection can
+reuse a versioned policy projection from Redis. This cache is off by default.
+Each authorization check reads current PostgreSQL state, including committed
+revocations and permission changes. Login and introspection require their shared
+attempt limits even when caching is disabled.
 
 ## Implemented capabilities
 
-| Area              | Current behavior                                                                                                            |
-| ----------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| Authentication    | Password login, Rust-owned opaque browser sessions, shared login attempt limits                                             |
-| OpenID Connect    | Confidential clients, authorization code with S256 PKCE, discovery, JWKS, signed RS256 ID tokens                            |
-| Credentials       | Opaque access tokens, rotating session-bound refresh tokens, personal API keys                                              |
-| Authorization     | Application-scoped roles, explicit capabilities, resource scope limits, immutable credential ceilings                       |
-| Token checks      | Scoped UserInfo, client and resource-server introspection, client-bound revocation                                          |
-| Account lifecycle | Invitation-only onboarding, current-email verification, individual session termination, account deactivation and revoke-all |
-| Console           | User directory, client and access catalogs, extended profiles, private pictures, login branding                             |
-| Operations        | Rust CLI, separate database roles, durable limiter activation records, Compose and Kubernetes packaging                     |
+| Area              | Current behavior                                                                                                                         |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| Authentication    | Password login, Rust-owned opaque browser sessions, shared login attempt limits                                                          |
+| OpenID Connect    | Confidential clients, authorization code with S256 PKCE, discovery, JWKS, signed RS256 ID tokens                                         |
+| Credentials       | Opaque access tokens, rotating session-bound refresh tokens, personal API keys                                                           |
+| Authorization     | Application-scoped roles, explicit capabilities, resource scope limits, immutable credential ceilings                                    |
+| Token checks      | Scoped UserInfo, client and resource-server introspection, client-bound revocation                                                       |
+| Account lifecycle | Invitation-only onboarding, current-email verification, individual session termination, account deactivation and revoke-all              |
+| Console           | English and Spanish workflows, directory, client and access catalogs, policy map, private profiles and login branding                    |
+| Operations        | Audited account and catalog commands, separate database roles, migration, signing and limiter journals, Compose and Kubernetes packaging |
 
-Back-channel logout has persisted relying-party session references and signed
-`sid` claims, destination registration, and durable notifications for individual
-browser-session termination. Account-wide triggers and receiver qualification remain
-open. Password recovery,
-email changes, passkeys, delegated administration, and authorization computation
-caching remain open work. The [status reference](docs/implementation-status.md)
-links each boundary to its guide and issue.
+[Back-channel logout](docs/backchannel-logout.md) queues signed notifications
+for participating applications after sign-out, login replacement, individual
+session termination, account deactivation, revoke-all or password-credential
+revocation. Independent receiver qualification, password change and reset,
+email changes, passkeys and delegated administration remain open.
+
+[Managed Compose recovery](docs/compose.md#backup-and-quarantined-restoration)
+supports a signed quarantine request, isolated restore, inspection and a
+read-only comparison of one user's authority in one application. Returning a
+restored database to service remains unsupported.
 
 ## Quick start
 

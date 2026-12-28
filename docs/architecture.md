@@ -54,20 +54,31 @@ flowchart TB
     Proxy -->|Private HTTP and canonical Host| Rust["Rust process"]
     Rust --> Primary[("PostgreSQL primary")]
     Rust --> Limiter[("Dedicated Redis limiter")]
-    Rust -.-> Cache[("Separate Redis cache")]
+    Rust -.-> Cache[("Redis policy cache")]
+    Rust -.-> Logout["Registered HTTPS logout destinations"]
     Rust -.-> SMTP["TLS SMTP"]
     Rust -.-> Bucket["Private S3 bucket"]
     Operator["Explicit operator process"] --> Primary
-    Operator -->|Activation only| Limiter
+    Operator -->|Activation and status| Limiter
+    Operator -->|Status| Cache
+    CLI["Account and catalog commands"] --> Primary
+    CLI -->|Administrator login budget| Limiter
 ```
 
-Dashed edges describe optional services or reserved cache infrastructure. The cache
-service has no positive authorization role. SMTP and object storage require explicit
-configuration. The browser never connects directly to PostgreSQL, Redis, or private objects.
+Dashed edges describe optional integrations. The browser never connects
+directly to PostgreSQL, Redis or private objects. The provider sends signed
+logout notifications to registered destinations. Email and media storage
+require separate configuration.
+
+[Login](redis.md) and [introspection](introspection-admission.md) require
+shared attempt limits. For introspection the deployment budget precedes caller
+authentication. A verified client or resource then consumes its own budget.
+The final transaction repeats authentication. An unavailable limiter blocks
+admission. The separate optional cache can fail without blocking a primary read.
 
 Rust owns all server behavior. SvelteKit produces static assets with TypeScript and
-Svelte 5. Node serves development assets and builds the console. It is absent from
-the production application runtime.
+Svelte 5. Node serves development assets and builds the console. The packaged
+application serves the resulting files without Node.
 
 The proxy terminates TLS and preserves the canonical `Host`. Rust does not trust
 forwarded headers as proof of origin, scheme, or caller identity. Network isolation
@@ -75,19 +86,28 @@ must prevent public access to the plain HTTP listener.
 
 ## Different forms of authority
 
-| Subject                | Authority source                                                 | Boundary                                                             |
-| ---------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------- |
-| Browser user           | Live session, active account, credential epoch                   | Owner operations or explicit platform administrator membership       |
-| Platform administrator | Current membership and recent password authentication for writes | Directory and catalog administration, no resource-access bypass      |
-| OAuth client           | Registered confidential client and secret verifier               | Its callbacks, flow policy, resource allowances, and token ownership |
-| Resource server        | Separate resource credential                                     | Introspection for one registered audience                            |
-| Personal API key       | Live user authority intersected with its issuance ceiling        | One application and selected resources                               |
-| Operator command       | Deployment credentials and command-specific checks               | See the [authority matrix](operator-authority.md)                    |
-| Database owner         | Schema ownership                                                 | Trusted authority outside ordinary runtime restrictions              |
+| Subject                        | Authority source                                                 | Boundary                                                             |
+| ------------------------------ | ---------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Browser user                   | Live session, active account, credential epoch                   | Owner operations or explicit platform administrator membership       |
+| Platform administrator         | Current membership and recent password authentication for writes | Directory and catalog administration, no resource-access bypass      |
+| OAuth client                   | Registered confidential client and secret verifier               | Its callbacks, flow policy, resource allowances, and token ownership |
+| Resource server                | Separate resource credential                                     | Introspection for one registered audience                            |
+| Personal API key               | Live user authority intersected with its issuance ceiling        | One application and selected resources                               |
+| Operator command               | Deployment credentials and command-specific checks               | See the [authority matrix](operator-authority.md)                    |
+| Database owner                 | Schema ownership                                                 | Trusted authority outside ordinary runtime restrictions              |
+| Compose recovery administrator | Independent signing key enrolled outside the database            | Signed quarantine admission and scoped offline review                |
 
-Application ownership records a contact. It grants no administrator membership or
-resource permission. An ID token authenticates an OIDC event to its client. It is
-not a protected API access token.
+[Application ownership](registration.md) records a contact by principal ID.
+Reads reflect that principal's current email. Assigning ownership requires an
+active account and grants no administrator membership or resource permission.
+The owner of an application cannot use that relationship to view another
+person's [private profile](profiles-and-media.md). Profile and portrait reads
+require the subject's own live browser session or a current platform administrator.
+Writes also require recent sign-in and the expected revision.
+
+An ID token authenticates an OIDC event to its client. A protected API requires
+its own access check. A signed Logout Token asks a registered application to
+terminate the session identified by its client-specific `sid`.
 
 ## Conceptual data model
 
@@ -112,6 +132,25 @@ erDiagram
 This diagram describes logical relationships, not literal table names or every
 foreign key. Explicit bindings attach shared role and capability definitions to
 applications. [Authorization](authorization.md) defines the permitted graph and set operations.
+
+## Worked authorization examples
+
+Assume all accounts, clients, resources and credentials are initially active,
+the credentials are unexpired and the required scopes and consent are present.
+Each row describes a separate sequence. Checks start after the change commits.
+
+| Change                                                                                                                    | Expected result                                                                                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The `reader` role grants `read` in applications A and B. Both APIs expose `read`. Ana's only assignment is `reader` in A. | Ana can obtain a `read` grant in A. A request through B's registered client fails because Ana has no assignment in B. A token for A also fails at B's audience check.            |
+| Ben's personal key includes `read` and `edit`. His only role loses `edit` and gains `publish`.                            | The key can read. It loses `edit` immediately and cannot use `publish`, which exceeds its original ceiling. Restoring `edit` can restore that permission on the still-valid key. |
+| An administrator deactivates Cara and later reactivates her account.                                                      | Deactivation advances the credential epoch. Cara can sign in again after reactivation, but her old sessions, access tokens, refresh tokens and personal keys still fail.         |
+| A refresh commits, the response is lost and the same client replays the consumed token during the family's lifetime.      | The replay revokes that family, including the new credentials. Other families survive. The client should start a new authorization flow after an uncertain response.             |
+
+The [role assignment](../crates/domain/tests/unit/authorization/evaluate.rs),
+[registration](../crates/adapters/tests/integration/registration.rs),
+[personal key](../crates/adapters/tests/integration/personal_keys.rs) and
+[refresh](../crates/adapters/tests/integration/refresh.rs) tests exercise
+these boundaries.
 
 ## Transactions and revocation
 
@@ -145,6 +184,16 @@ A global fence simplifies reasoning but creates a contention point. Current load
 require measurement against the [performance methodology](performance.md). A policy
 revision alone does not prove that a cached decision remains valid.
 
+The [optional Redis cache](redis.md) stores authenticated policy projections
+for OAuth resource introspection. It is disabled by default. A lookup precedes
+the [primary transaction](../crates/adapters/src/postgres/tokens/resources.rs).
+Reuse requires the correct integrity tag, schema, token context and current
+policy revision under the shared fence. PostgreSQL supplies live credential
+state and the issuance ceiling. The evaluator computes effective capabilities
+again on every request. Invalid or missing projections fall back to primary
+queries. The adapter releases the connection after commit and before storing
+a new projection.
+
 A resource server must introspect each request under the immediate-revocation
 contract. Caching an active response introduces a stale-access interval. A successful
 check does not make the resource server's later database write atomic with Darkhorse.
@@ -177,19 +226,36 @@ and its callers preserve the separate-read ordering.
 | Lost limiter continuity rejects attempts    | PostgreSQL generation binding and Redis identity checks | Recovery uses fencing and the complete wait                  |
 
 These are implementation contracts with targeted tests. They are not a formal
-proof against arbitrary privileged SQL, compromised hosts, or a restored stale
-database. A restored snapshot can resurrect old authority. Returning it to service
-requires an explicit revocation reconciliation or credential invalidation design.
+proof against arbitrary privileged SQL, compromised hosts or a restored stale
+database. A backup may predate an acknowledged revocation.
+
+### Managed Compose recovery
+
+The [managed runtime](../apps/server/src/main.rs) acquires a shared serving
+lease before constructing the server and workers. Quarantine requires an
+exclusive lock and an independently signed request bound to the deployment,
+issuer, operation and archive digest. Its receipt replaces the serving permit
+outside the restored database. An archived administrator account cannot
+authorize this transition.
+
+[Offline inspection](compose.md#backup-and-quarantined-restoration) verifies
+the protected completion record, database identity and connection restrictions.
+A scoped import can capture direct roles, role–capability pairs, account and
+application status, and platform-administrator membership for comparison with
+an independent signed decision. Even an exact match covers only the selected
+facts for that principal and application. No credentials are replaced, grants
+changed or workers restarted. Safe return to service remains unsupported.
 
 ## Effects outside PostgreSQL
 
-| Effect             | Commit boundary                                             | Failure handling                                                |
-| ------------------ | ----------------------------------------------------------- | --------------------------------------------------------------- |
-| Password hashing   | Outside the security transaction                            | Recheck the exact credential and actor after hashing            |
-| Media upload       | Pending record, object write, final publication transaction | Recheck authorization and revision, then clean orphaned objects |
-| Email delivery     | Durable queue followed by SMTP                              | Leases and bounded retries, possible duplicate delivery         |
-| Limiter activation | Durable intent, Redis initialization, PostgreSQL receipt    | Inspect durable evidence, then follow waited recovery           |
-| ID-token signing   | Bounded local signing inside code-exchange transaction      | Signing failure rolls back code consumption and issuance        |
+| Effect                                       | Commit boundary                                                                                                        | Failure handling                                                                  |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Password hashing                             | Outside the security transaction                                                                                       | Recheck the exact credential and actor after hashing                              |
+| Media upload                                 | Pending record, object write, final publication transaction                                                            | Recheck authorization and revision, then clean orphaned objects                   |
+| Email delivery                               | Durable queue followed by SMTP                                                                                         | Leases and bounded retries, possible duplicate delivery                           |
+| [Back-channel logout](backchannel-logout.md) | Local invalidation and durable intent commit together. Workers expand affected sessions and send signed HTTPS requests | A changed destination cancels old work. Retries can repeat a session notification |
+| Limiter activation                           | Durable intent, Redis initialization, PostgreSQL receipt                                                               | Inspect durable evidence, then follow waited recovery                             |
+| ID-token signing                             | Bounded local signing inside code-exchange transaction                                                                 | Signing failure rolls back code consumption and issuance                          |
 
 No distributed transaction covers Redis, SMTP, or object storage. Their protocols
 record enough state to detect uncertainty or retry a defined effect. A transport
