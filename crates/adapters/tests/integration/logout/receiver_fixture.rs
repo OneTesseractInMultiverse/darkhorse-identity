@@ -45,7 +45,10 @@ impl Receiver {
         receiver
     }
     pub fn configure(&mut self, issuer: &str, client: u128) {
-        self.command(json!({"command":"configure", "path":format!("/{client}"), "issuer":issuer,
+        self.configure_at(issuer, client, &format!("/{client}"));
+    }
+    pub fn configure_at(&mut self, issuer: &str, client: u128, path: &str) {
+        self.command(json!({"command":"configure", "path":path, "issuer":issuer,
             "client":uuid::Uuid::from_u128(client).to_string(), "jwksUrl":self.jwks_url,"ca":self.ca}));
     }
     pub async fn refresh_window(&self) {

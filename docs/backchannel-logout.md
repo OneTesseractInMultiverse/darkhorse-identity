@@ -109,10 +109,11 @@ notifications. The write requires the browser cookie, same-origin checks and
 
 These are private management routes, not OAuth Dynamic Client Registration.
 Client-secret authentication does not authorize configuration changes. Configuration
-history and its audit are retained. Updating a URI or disabling it cancels pending
-notifications tied to an older revision, including work not yet expanded into
-individual deliveries. It never redirects old notifications to the new URI. A
-request already in flight can finish after the change commits.
+history and its audit are retained. Updating a URI or disabling it makes pending
+notifications for an older revision ineligible for another attempt. The worker
+marks them `cancelled` when it next checks them for delivery. This also applies
+to work awaiting expansion. A request already in flight can finish after the
+change commits. Old notifications never move to the replacement URI.
 
 ## Durable delivery
 
@@ -176,11 +177,10 @@ sessions without an RP binding. Only bound sessions need child intents. The requ
 that revokes the account does not enumerate sessions or contact applications.
 Independent workers lock different roots; child inserts and cursor advancement
 commit together. Existing per-session intents prevent duplicate work when a browser
-also signs out. A subsequent sign-out of an old-epoch session uses the pending
-account snapshot, rather than a later destination registration.
-
-Every child retains the account transition's registration ordering and termination
-time. Destination edits cancel old work; they cannot redirect it. Delayed expansion
+also signs out. When both account and password-credential events cover a session,
+the earlier event determines its destination ordering and termination time.
+A subsequent sign-out of that session preserves the original snapshot.
+Destination edits cancel old work without redirecting it. Delayed expansion
 does not restart the 24-hour delivery window. Sessions from another account or a
 later epoch are excluded even if created before expansion starts. The selected old
 epoch can contain sessions already expired or independently ended; receivers must
@@ -279,9 +279,14 @@ responses are terminal failures. Retries never extend the 24-hour deadline.
 A process interruption leaves its lease recoverable by another process.
 
 The console distinguishes queued/retrying, accepted, failed and cancelled states.
-Acceptance records an HTTP acknowledgment; it cannot prove that the remote
-application destroyed its session. The worker deletes terminal delivery payloads
-and fully expanded, empty intents after seven days, in batches of at most 100.
+Acceptance records an HTTP acknowledgment. Only the application can confirm
+whether it ended its local session. For example, an application can commit a
+logout and lose its reply. If the administrator then changes the URI before the
+retry, Darkhorse records a cancellation against the original revision even
+though the application already ended the session.
+
+The worker deletes terminal delivery payloads and fully expanded, empty intents
+after seven days, in batches of at most 100.
 Immutable delivery audits, destination history and RP associations remain retained.
 Failed notifications have no automatic administrative replay mechanism.
 
@@ -387,14 +392,33 @@ limits, not deployment defaults or capacity measurements. SQLite synchronous cal
 and one local file do not model a distributed application store. All production
 replicas and callback writers need one coherent transactional authority.
 
-The PostgreSQL boundary test drives actual code exchanges, persisted RP bindings,
-logout registration, local revocation, queue claims, signing and verified HTTPS
-delivery. It demonstrates two registered applications, multiple sessions for one
-binding, a newer login, an unrelated principal, receiver unavailability, a lost
-acknowledgment after commit, reopening the receiver store, a new provider connection
-pool, and a retry after prepublished signing-key rotation. Separate SQLite tests
-exercise rollback, process restart, concurrent connections, expiry and full-store
-behavior. No new PostgreSQL migration, Redis use or production dependency is needed.
+The [PostgreSQL receiver tests](../crates/adapters/tests/integration/logout/receiver.rs)
+drive actual code exchanges, persisted RP bindings, logout registration, local
+revocation, queue claims, signing and verified HTTPS delivery. One scenario covers
+two registered applications, multiple sessions for one binding, receiver
+unavailability and a lost acknowledgment after commit. It reopens the receiver
+store and retries from a new provider connection pool after signing-key rotation.
+
+Another scenario revokes a password credential and advances the account epoch in
+one fixture transaction. Both events apply to the same browser session. The
+worker creates one session intent and two application deliveries. Both use the
+earlier credential event's registration snapshot and delivery deadline.
+Both old access tokens fail UserInfo checks immediately after commit. After a
+lost reply and a receiver store restart, two workers finish the deliveries.
+The newer login and an unrelated account remain active, and delayed callbacks
+cannot restore either ended application session. The fixture replaces the
+credential directly in PostgreSQL. Authenticated password change and recovery
+remain pending.
+
+A destination-change scenario drops the reply after the receiver commits logout.
+It checks that the ended browser session cannot edit the registration, a current
+administrator can replace the URI, and the next delivery check cancels the old
+retry without sending it again. A late result cannot overwrite that cancellation.
+A later sign-out uses the replacement URI.
+
+Separate SQLite tests exercise rollback, process restart, concurrent connections,
+expiry and full-store behavior. The receiver tests need no additional PostgreSQL
+migration, Redis instance or production dependency.
 
 ### Trusted JWKS retrieval and rotation
 
@@ -575,8 +599,8 @@ transport inputs, destination policy, delivery outcomes and console decoding.
 `make test-postgres` exercises migration preservation, atomic intent persistence,
 revision conflicts, audit suppression, exclusive claims, stale completion, lease
 recovery, bounded fan-out, cancellation and expiry against real PostgreSQL.
-It also runs the two-application receiver scenario and the SQLite transaction
-checks; the host needs the pinned Node version and OpenSSL in addition to Docker.
+It also runs the receiver scenarios and the SQLite transaction checks.
+The host needs the pinned Node version and OpenSSL in addition to Docker.
 `make test-logout-receiver` runs receiver/JWKS validation, verified local HTTPS
 rotation/outage and SQLite persistence, concurrency and process-restart checks
 without Docker. It requires the pinned Node version and OpenSSL. Its unit portion uses

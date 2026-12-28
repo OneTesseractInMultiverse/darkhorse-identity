@@ -12,10 +12,17 @@ assignments to the existing authorization engine and freezes permission ceilings
 consent, code issuance and redemption. [Resource-server introspection](resource-introspection.md)
 recomputes live capabilities within those ceilings. Opted-in clients support
 [session-bound refresh rotation](refresh-tokens.md). [Catalog management](catalog-administration.md) and
-[extended profiles](profiles-and-media.md) are implemented. Back-channel notification
-delivery remains incomplete. Registration allowances never grant user capabilities.
-New ID tokens carry [application-specific session references](backchannel-logout.md)
-as the prerequisite for targeted logout. Notification delivery is still pending.
+[extended profiles](profiles-and-media.md) are implemented. Registration allowances
+never grant user capabilities.
+
+New ID tokens include an application-specific session reference (`sid`).
+Clients with a registered HTTPS logout endpoint can receive
+[signed back-channel notifications](backchannel-logout.md#termination-contract)
+for individual session termination, account-wide revocation or deactivation,
+and password-credential revocation. Discovery lists `sid` among supported
+claims. Provider-wide logout support remains unadvertised while additional
+account-security workflows and interoperability checks are pending.
+
 [Issue #8](https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/8)
 retains failure, coverage and operational qualification. No OIDC conformance or
 production-readiness claim is made.
@@ -113,9 +120,9 @@ Provider binding and key changes commit together for these journaled mutations.
   use `typ=logout+jwt` and expire after 120 seconds. The signing ports keep their
   claim schemas separate: ID tokens bind nonce/authentication context; Logout
   Tokens carry the logout event, subject, session and unique token reference.
-  The Logout Token signing primitive and test-only reference validation are
-  implemented. Production trigger/outbox/delivery integration remains pending;
-  see [back-channel logout](backchannel-logout.md). Access credentials are opaque.
+  The [delivery worker](backchannel-logout.md#durable-delivery) signs each attempt
+  with the active key after it claims a committed notification. A retry carries
+  the same `sid` and a fresh `jti`. Access credentials are opaque.
   Refresh credentials use the separate [rotation contract](refresh-tokens.md).
 
 Key operations and their audit write commit together. Failed audit writes roll back
@@ -236,7 +243,9 @@ when that attempt did not commit. A lost committed response requires a new
 browser flow. Correctly bound replay (including after code expiry) is rejected
 and revokes the associated access token. Wrong authentication or binding cannot
 revoke another flow's token. Replay cannot retract an ID token already received
-and accepted by a client. Downstream session logout is separate unfinished work.
+and accepted by a client. Revoking an access token alone leaves the browser
+session active and sends no logout notification. A client receiving a Logout
+Token must validate it and end its own matching sessions.
 Token responses/errors carry `Cache-Control: no-store` and `Pragma: no-cache`.
 
 `GET /userinfo` accepts only an opaque access credential in a single Bearer header.
@@ -336,6 +345,9 @@ a code, plus continuation tampering, replay, expiry, forced login, concurrent
 materialization and registration changes. It exercises the resource HTTP flow, frozen
 consent, permission-change races and bounded policy projections. See
 [resource verification](resource-issuance.md#verification-and-remaining-work).
+The [logout receiver tests](backchannel-logout.md#reference-receiver-and-application-integration)
+exercise signed HTTPS delivery, lost responses and session isolation across
+two registered applications.
 
 `make test-browser` runs the static portal through verified HTTPS with real Rust,
 PostgreSQL and Redis. Its test-only confidential reference client lives in
