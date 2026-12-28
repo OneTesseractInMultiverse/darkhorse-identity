@@ -326,7 +326,11 @@ protected completion record. A missing principal or application, an unsupported
 schema, a missing application binding, more than 128 assignments or more than
 256 role-to-capability pairs prevents a scoped completion. An empty
 role set is valid for an existing principal and application. The current
-command captures one principal and application per restore. The original
+command captures one principal and application per restore. The rehearsal
+uses a separate application with two roles and 257 role–capability pairs to
+verify overflow handling. The import can finish while snapshot capture fails.
+The database then stays quarantined with no completion record. Inspection and
+review must fail, and repeating the operation cannot overwrite the target. The original
 unscoped format supports inspection only. A role-only completion (version 2)
 still accepts the original `darkhorse.recovery.review-roles.v1` decision without
 status fields or capability pairs. New scoped completions (version 3) require

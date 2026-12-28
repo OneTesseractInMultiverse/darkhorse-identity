@@ -142,48 +142,91 @@ export async function qualifyRestore(
   const original = await query(source);
   assert.match(original, /^[1-9][0-9]*\|1$/);
   const scopedRestore = () => restore(roleReview.selectors);
-  await interruptImport(stack, scopedRestore, query, database, owner, record);
-  await assert.rejects(lstat(record), { code: "ENOENT" });
-  const incomplete = await inspect();
-  assert.notEqual(incomplete.code, 0);
-  assert.equal(incomplete.stdout, "");
-  assert.match(
-    incomplete.stderr,
-    /Missing protected restore completion record\./,
-  );
-  await roleReview.assertDenied("a failed import has no reviewable snapshot");
-  await checkReceipt();
-  await assertRestrictedRoles(query, database, owner, true);
-  await assertQuarantineConnectionsDenied(compose, stack, database);
+  const identity = `SELECT oid FROM pg_database WHERE datname='${database}' AND datdba='postgres'::regrole`;
+  const roleIds = `SELECT '${database}'::regrole::oid, '${owner}'::regrole::oid`;
+  const marker = "SELECT marker FROM public.restore_qualification_probe";
+  const failedOids = new Set();
+  async function checkImportedMarker() {
+    assert.equal(
+      await query(
+        `SELECT tableowner FROM pg_tables WHERE schemaname='public' AND tablename='restore_qualification_probe'`,
+        database,
+      ),
+      owner,
+    );
+    assert.equal(await query(marker, database), "1");
+  }
+  // Only this isolated Compose fixture may reset a retained target. Establish
+  // the sealed posture and exact contents before and after a refused retry.
+  async function resetFailedTarget(assertRows) {
+    const failedOid = await query(identity);
+    assert.match(failedOid, /^[1-9][0-9]*$/);
+    assert.ok(!failedOids.has(failedOid));
+    failedOids.add(failedOid);
+    const failedRoles = await query(roleIds);
+    assert.match(failedRoles, /^[1-9][0-9]*\|[1-9][0-9]*$/);
+    await assert.rejects(lstat(record), { code: "ENOENT" });
+    await assert.rejects(lstat(record + ".pending"), { code: "ENOENT" });
+    const incomplete = await inspect();
+    assert.notEqual(incomplete.code, 0);
+    assert.equal(incomplete.stdout, "");
+    assert.match(
+      incomplete.stderr,
+      /Missing protected restore completion record\./,
+    );
+    await roleReview.assertDenied(
+      "an incomplete restore has no reviewable snapshot",
+    );
+    await checkReceipt();
+    await assertRestrictedRoles(query, database, owner, true);
+    await assertQuarantineConnectionsDenied(compose, stack, database);
+    await assertRows();
+    assert.notEqual(
+      (await restore()).code,
+      0,
+      "operator must retain and refuse the incomplete target",
+    );
+    assert.equal(await query(identity), failedOid);
+    await assertRestrictedRoles(query, database, owner, true);
+    await assertRows();
+    assert.equal(await query(source), original);
+    assert.equal(
+      await query(
+        `SELECT count(*) FROM pg_stat_activity WHERE datname='${database}'`,
+      ),
+      "0",
+    );
+    assert.equal(await query(roleIds), failedRoles);
+    assert.equal(await query(identity), failedOid);
+    await query(`DROP DATABASE ${database}`);
+    assert.equal(await query(roleIds), failedRoles);
+    await query(`DROP ROLE ${database}, ${owner}`);
+    await assertNoRecoveryObjects(query);
+  }
 
-  const identity = `SELECT oid FROM pg_database WHERE datname='${database}'`;
-  const failedOid = await query(identity);
-  assert.match(failedOid, /^[1-9][0-9]*$/);
+  await interruptImport(stack, scopedRestore, query, database, owner, record);
   const userRelations = `SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
     WHERE NOT starts_with(n.nspname, 'pg_') AND n.nspname<>'information_schema'`;
-  assert.equal(
-    await query(userRelations, database),
-    "0",
-    "cancelled restore rolled back all user relations",
+  await resetFailedTarget(async () => {
+    assert.equal(
+      await query(userRelations, database),
+      "0",
+      "cancelled restore rolled back all user relations",
+    );
+  });
+
+  const overflow = await restore(roleReview.overflow.selectors);
+  assert.ok(Number.isInteger(overflow.code) && overflow.code > 0);
+  assert.equal(overflow.stdout, "");
+  assert.ok(
+    overflow.stderr.includes(`Cannot confirm role snapshot for ${database}.`),
+    "the imported 257-pair scope must fail at snapshot capture",
   );
-  assert.notEqual(
-    (await restore()).code,
-    0,
-    "operator must retain and refuse the incomplete target",
-  );
-  assert.equal(await query(identity), failedOid);
-  assert.equal(await query(userRelations, database), "0");
-  assert.equal(
-    await query(
-      `SELECT count(*) FROM pg_stat_activity WHERE datname='${database}'`,
-    ),
-    "0",
-  );
-  // Only the disposable Compose fixture resets its own verified failed target
-  // to qualify the identical signed archive against a fresh database.
-  await query(`DROP DATABASE ${database}`);
-  await query(`DROP ROLE ${database}, ${owner}`);
-  await assertNoRecoveryObjects(query);
+  await checkQuarantinedStarts(stack);
+  await resetFailedTarget(async () => {
+    await checkImportedMarker();
+    await roleReview.overflow.assertRows(database);
+  });
 
   const complete = await scopedRestore();
   assert.equal(complete.code, 0, "fresh signed restore must succeed");
@@ -193,17 +236,10 @@ export async function qualifyRestore(
   );
   await assertRestrictedRoles(query, database, owner, true);
   await assertQuarantineConnectionsDenied(compose, stack, database);
-  assert.equal(
-    await query(
-      `SELECT tableowner FROM pg_tables WHERE schemaname='public' AND tablename='restore_qualification_probe'`,
-      database,
-    ),
-    owner,
-  );
+  await checkImportedMarker();
   const restoredOid = await query(identity);
-  assert.notEqual(restoredOid, failedOid);
-  const marker = "SELECT marker FROM public.restore_qualification_probe";
-  assert.equal(await query(marker, database), "1");
+  assert.match(restoredOid, /^[1-9][0-9]*$/);
+  assert.ok(!failedOids.has(restoredOid));
   const info = await lstat(record);
   assert.ok(info.isFile());
   assert.equal(info.nlink, 1);

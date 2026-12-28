@@ -923,7 +923,7 @@ async function archive(recovery) {
   }
   await checkReplacedRestore(stack, admission, database, query);
   console.log(
-    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import, restored lifecycle/audit/logout history, sealed restore inspection, read-only role review and same-name replacement rejection passed.",
+    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import, rejection of an oversized role snapshot, restored lifecycle/audit/logout history, sealed restore inspection, read-only role review and same-name replacement rejection passed.",
   );
 }
 

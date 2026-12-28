@@ -3,6 +3,61 @@ import { createHash, randomUUID, sign } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+// Keep each role below 256 capabilities. Only the total number of distinct
+// (role, capability) pairs in this second application exceeds the review bound.
+async function seedOverflowScope(query, principal) {
+  const application = randomUUID();
+  const first = randomUUID();
+  const second = randomUUID();
+  await query(`BEGIN;
+    SELECT singleton FROM security_state WHERE singleton FOR UPDATE;
+    INSERT INTO applications(id,name,owner_id,active)
+      VALUES ('${application}','Oversized role review','${principal}',true);
+    INSERT INTO roles(id,name) VALUES
+      ('${first}','First overflow role'), ('${second}','Second overflow role');
+    INSERT INTO role_applications(application_id,role_id) VALUES
+      ('${application}','${first}'), ('${application}','${second}');
+    INSERT INTO capabilities(id,permission_key,meaning)
+      SELECT gen_random_uuid(), 'recovery.overflow.' || n, 'Overflow fixture'
+      FROM generate_series(1,129) AS fixture(n);
+    INSERT INTO capability_applications(application_id,capability_id)
+      SELECT '${application}', c.id FROM generate_series(1,129) AS fixture(n)
+      JOIN capabilities c ON c.permission_key = 'recovery.overflow.' || n;
+    INSERT INTO role_capabilities(role_id,capability_id)
+      SELECT '${first}'::uuid, capability_id FROM capability_applications
+      WHERE application_id='${application}'
+      UNION ALL
+      (SELECT '${second}'::uuid, capability_id FROM capability_applications
+       WHERE application_id='${application}' ORDER BY capability_id LIMIT 128);
+    INSERT INTO principal_roles(principal_id,application_id,role_id) VALUES
+      ('${principal}','${application}','${first}'),
+      ('${principal}','${application}','${second}');
+    COMMIT;`);
+  async function assertRows(database) {
+    assert.equal(
+      await query(
+        `SELECT count(DISTINCT role_id), count(DISTINCT capability_id), count(*)
+         FROM public.principal_roles
+         JOIN public.role_applications USING (application_id, role_id)
+         JOIN public.role_capabilities USING (role_id)
+         JOIN public.capability_applications USING (application_id, capability_id)
+         WHERE principal_id='${principal}' AND application_id='${application}'`,
+        database,
+      ),
+      "2|129|257",
+      "all 257 assigned pairs must be bound to the selected application",
+    );
+  }
+  await assertRows("darkhorse");
+  return {
+    selectors: {
+      RECOVERY_REVIEW_PRINCIPAL: principal,
+      RECOVERY_REVIEW_APPLICATION: application,
+    },
+    assertRows,
+  };
+}
+
 export async function seedRecoveryRoles(query) {
   // This member has no credentials. The bootstrap administrator stays eligible.
   const principal = randomUUID();
@@ -51,6 +106,7 @@ export async function seedRecoveryRoles(query) {
         database,
       ),
     );
+  const overflow = await seedOverflowScope(query, principal);
   const archived = await read("darkhorse");
   assert.deepEqual(archived.role_ids, [approved, withdrawn]);
   assert.deepEqual(archived.role_capabilities, [retained, removed, shared]);
@@ -67,6 +123,7 @@ export async function seedRecoveryRoles(query) {
     removed,
     shared,
     archived,
+    overflow,
     async withdrawAfterBackup() {
       await query(`BEGIN;
         SELECT singleton FROM security_state WHERE singleton FOR UPDATE;
@@ -192,6 +249,7 @@ export async function prepareRecoveryRoleReview(
       RECOVERY_REVIEW_PRINCIPAL: roles.principal,
       RECOVERY_REVIEW_APPLICATION: roles.application,
     },
+    overflow: roles.overflow,
     assertDenied,
     async qualify(database) {
       await roles.assertRows(database);
