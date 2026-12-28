@@ -79,7 +79,9 @@ export function boundaryResult(suite, result) {
       break;
   }
   const browser =
-    suite === "browser" ? browserEvidence(result.stdout) : undefined;
+    suite === "browser"
+      ? browserEvidence(result.stdout, result.stderr)
+      : undefined;
   const passed =
     result.code === 0 &&
     !result.interrupted &&
@@ -99,11 +101,15 @@ export function boundaryResult(suite, result) {
       suite === "redis" && worker
         ? "executed by passing parent scenario"
         : "not applicable or not verified",
-    failedTests: [
-      ...testOutput.matchAll(/^test ([a-zA-Z0-9_:]{1,200}) \.\.\. FAILED$/gm),
-    ]
-      .slice(0, 100)
-      .map((m) => m[1]),
+    failedTests: browser?.credentialDisclosure
+      ? []
+      : [
+          ...testOutput.matchAll(
+            /^test ([a-zA-Z0-9_:]{1,200}) \.\.\. FAILED$/gm,
+          ),
+        ]
+          .slice(0, 100)
+          .map((m) => m[1]),
   };
 }
 

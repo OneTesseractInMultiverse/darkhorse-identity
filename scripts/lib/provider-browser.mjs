@@ -19,6 +19,11 @@ import { verifyResourceChecks } from "./resource-checks-browser.mjs";
 import { verifyRefresh } from "./refresh-browser.mjs";
 import { verifyIdentityChecks } from "./identity-checks-browser.mjs";
 import {
+  checkedResponse,
+  rejectedSecret,
+  rejectedVerifier,
+} from "./provider-disclosure.mjs";
+import {
   beginAuthorization,
   completeAuthorization,
   createConfidentialOidcClient,
@@ -287,23 +292,29 @@ export async function verifyProvider(
     proof = verifier,
     headers = {},
   ) =>
-    exchange(
-      origin,
-      ca,
+    checkedResponse(
+      exchange(
+        origin,
+        ca,
+        expected.client,
+        secret,
+        expected.redirect,
+        value,
+        proof,
+        headers,
+      ),
       expected.client,
       secret,
-      expected.redirect,
       value,
       proof,
-      headers,
     );
-  const invalidClient = await redeem(code, "00".repeat(32));
+  const invalidClient = await redeem(code, rejectedSecret);
   assert.equal(invalidClient.status, 401);
   assertApiJsonResponse("post", "/token", invalidClient);
   const invalidProof = await redeem(
     code,
     registered.body.client_secret,
-    "z".repeat(43),
+    rejectedVerifier,
   );
   assert.equal(invalidProof.status, 400);
   assertApiJsonResponse("post", "/token", invalidProof);
@@ -341,7 +352,16 @@ export async function verifyProvider(
       }),
     );
   }
-  const info = await userinfo(origin, ca, issued.body.access_token);
+  const profile = (credential) =>
+    checkedResponse(
+      userinfo(origin, ca, credential),
+      expected.client,
+      registered.body.client_secret,
+      credential,
+      issued.body.access_token,
+      issued.body.id_token,
+    );
+  const info = await profile(issued.body.access_token);
   assertApiJsonResponse("get", "/userinfo", info);
   assert.equal(info.status, 200);
   assert.deepEqual(info.body, { sub: principal });
@@ -350,16 +370,13 @@ export async function verifyProvider(
     code,
     "eyJ0eXAiOiJsb2dvdXQrand0In0.eyJldmVudHMiOnt9fQ.signature",
   ]) {
-    const rejected = await userinfo(origin, ca, credential);
+    const rejected = await profile(credential);
     assert.equal(rejected.status, 401);
     assertApiJsonResponse("get", "/userinfo", rejected);
   }
   // An authenticated replay rejects and revokes the issued access credential.
   assert.equal((await redeem()).status, 400);
-  assert.equal(
-    (await userinfo(origin, ca, issued.body.access_token)).status,
-    401,
-  );
+  assert.equal((await profile(issued.body.access_token)).status, 401);
   query.set("prompt", "none");
   await page.goto(`${origin}/authorize?${query}`);
   const silentCode = validateCallback(page.url(), expected);

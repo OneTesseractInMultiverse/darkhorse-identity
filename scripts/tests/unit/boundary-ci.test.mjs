@@ -171,6 +171,34 @@ const browserMarkers = browserPhases
   )
   .join("");
 const browserComplete = "DARKHORSE_BROWSER_COMPLETED:1\n";
+test("browser evidence fails privately on credentials in either captured stream", () => {
+  const complete = browserNative + browserMarkers + browserComplete;
+  const secret = "deadc0de".repeat(8);
+  const basic = Buffer.from(
+    `11111111-1111-4111-8111-111111111111:${secret}`,
+  ).toString("base64");
+  for (const value of [
+    secret,
+    basic,
+    "z".repeat(43),
+    "dc_" + "12".repeat(32),
+    "da_" + "34".repeat(32),
+    "dr_" + "56".repeat(32),
+    'client_secret="' + "ab".repeat(32) + '"',
+    "Authorization: Basic " + "A".repeat(136),
+    "Authorization: Bearer " + "B".repeat(48),
+  ]) {
+    for (const input of [
+      result(complete + `test ${value} ... FAILED\n`),
+      result(complete, 0, `rejected request ${value}\n`),
+    ]) {
+      const report = boundaryResult("browser", input);
+      assert.equal(report.status, "failed");
+      assert.equal(report.browser.credentialDisclosure, true);
+      assert.ok(!JSON.stringify(report).includes(value));
+    }
+  }
+});
 test("browser qualification requires every native binary, ordered browser phases and completed teardown", () => {
   const raw = browserNative + browserMarkers + browserComplete;
   const report = boundaryResult(

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import { checkedResponse, rejectedSecret } from "./provider-disclosure.mjs";
 import {
   exchange,
   userinfo,
@@ -104,15 +105,25 @@ export async function verifyIdentityChecks({
     password = secret,
     headers = {},
   ) =>
-    manage(
-      origin,
-      ca,
-      endpoint,
+    checkedResponse(
+      manage(
+        origin,
+        ca,
+        endpoint,
+        client,
+        password,
+        access,
+        "refresh_token",
+        headers,
+      ),
       client,
       password,
       access,
-      "refresh_token",
-      headers,
+      firstToken,
+      first.client_secret,
+      token.body.access_token,
+      token.body.id_token,
+      secret,
     );
   const active = await check(token.body.access_token);
   assert.equal(active.status, 200);
@@ -156,11 +167,18 @@ export async function verifyIdentityChecks({
     const revoked = await check(input, "revoke");
     assert.equal(revoked.status, 200);
     assert.equal(revoked.body, null);
-    const denied = await check(input, "introspect", "00".repeat(32));
+    const denied = await check(input, "introspect", rejectedSecret);
     assert.equal(denied.status, 401);
     assert.deepEqual(denied.body, { error: "invalid_client" });
   }
   for (const endpoint of ["introspect", "revoke"]) {
+    const denied = await check(
+      token.body.access_token,
+      endpoint,
+      rejectedSecret,
+    );
+    assert.equal(denied.status, 401);
+    assert.deepEqual(denied.body, { error: "invalid_client" });
     for (const headers of [{ origin }, { cookie: "unrelated=1" }])
       assert.equal(
         (await check(token.body.access_token, endpoint, secret, headers))

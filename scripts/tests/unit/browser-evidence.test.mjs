@@ -46,6 +46,19 @@ test("failed work never emits a pass and invalid phases never start work", async
   });
 });
 
+test("a disclosure suppresses diagnostics and preserves the last observed phase", () => {
+  const diagnostic = { type: "Error", locations: [] };
+  const stdout = [
+    browserMarker("setup", "started"),
+    `DARKHORSE_DIAGNOSTIC:${JSON.stringify(diagnostic)}`,
+  ].join("\n");
+  const report = browserEvidence(stdout, "da_" + "ab".repeat(32));
+  assert.equal(report.phase, "setup");
+  assert.equal(report.status, "incomplete");
+  assert.equal(report.credentialDisclosure, true);
+  assert.equal(report.diagnostic, undefined);
+});
+
 test("diagnostics keep source locations while discarding messages, URLs and assertion values", async () => {
   const { browserFailure } = await import("../../lib/browser-evidence.mjs");
   const error = {

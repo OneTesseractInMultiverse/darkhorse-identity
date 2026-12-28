@@ -1,3 +1,5 @@
+import { containsProviderCredential } from "./provider-disclosure.mjs";
+
 export const browserPhases = Object.freeze([
   "setup",
   "localization",
@@ -26,7 +28,9 @@ const expected = [
   ]),
   browserCompleted,
 ];
-export function browserEvidence(stdout) {
+export function browserEvidence(stdout, stderr = "") {
+  const credentialDisclosure =
+    containsProviderCredential(stdout) || containsProviderCredential(stderr);
   const markers = stdout
     .split("\n")
     .filter((line) => line.startsWith("DARKHORSE_BROWSER"));
@@ -34,12 +38,13 @@ export function browserEvidence(stdout) {
     .split("\n")
     .filter((line) => line.startsWith("DARKHORSE_DIAGNOSTIC:"));
   const diagnostic =
-    diagnosticLines.length === 1
+    !credentialDisclosure && diagnosticLines.length === 1
       ? decodeDiagnostic(
           diagnosticLines[0].slice("DARKHORSE_DIAGNOSTIC:".length),
         )
       : undefined;
   const completed =
+    !credentialDisclosure &&
     diagnosticLines.length === 0 &&
     markers.length === expected.length &&
     markers.every((line, i) => line === expected[i]);
@@ -47,6 +52,7 @@ export function browserEvidence(stdout) {
   while (prefix < expected.length && markers[prefix] === expected[prefix])
     prefix++;
   return {
+    ...(credentialDisclosure ? { credentialDisclosure } : {}),
     ...(diagnostic ? { diagnostic } : {}),
     status: completed ? "completed" : "incomplete",
     phase:

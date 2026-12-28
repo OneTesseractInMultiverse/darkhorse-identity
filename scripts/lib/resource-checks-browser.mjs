@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { manage } from "./reference-client.mjs";
+import { checkedResponse, rejectedSecret } from "./provider-disclosure.mjs";
 import {
   beginResourceAuthorization,
   completeAuthorization,
@@ -132,15 +133,22 @@ export async function verifyResourceChecks(options) {
     secret = app.credential.secret,
     headers = {},
   ) =>
-    manage(
-      origin,
-      ca,
-      endpoint,
+    checkedResponse(
+      manage(
+        origin,
+        ca,
+        endpoint,
+        app.credential.introspection_client_id,
+        secret,
+        token,
+        "access_token",
+        headers,
+      ),
       app.credential.introspection_client_id,
       secret,
       token,
-      "access_token",
-      headers,
+      app.credential.secret,
+      app.secret,
     );
   for (const [app, own, other] of [
     [first, tokens[0], tokens[1]],
@@ -179,7 +187,7 @@ export async function verifyResourceChecks(options) {
       app,
       "unknown",
       "introspect",
-      "00".repeat(32),
+      rejectedSecret,
     );
     assert.equal(invalidCaller.status, 401);
     assertApiJsonResponse("post", "/introspect", invalidCaller);
