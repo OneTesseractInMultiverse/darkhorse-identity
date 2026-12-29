@@ -243,8 +243,15 @@ the protected completion record, database identity and connection restrictions.
 A scoped import can capture direct roles, role–capability pairs, account and
 application status, and platform-administrator membership for comparison with
 an independent signed decision. Even an exact match covers only the selected
-facts for that principal and application. No credentials are replaced, grants
-changed or workers restarted. Safe return to service remains unsupported.
+facts for that principal and application.
+
+[Token invalidation](compose.md#invalidate-restored-access-tokens-and-refresh-families)
+requires a separate signed decision bound to the completion digest. An external
+journal records intent before opening a restricted socket login and completion
+after verifying the database seal. Revocation flags and per-transition audit
+events share one PostgreSQL transaction. A retry selects only remaining rows.
+The API and delivery workers stay offline. Safe return to service remains
+unsupported.
 
 ## Effects outside PostgreSQL
 

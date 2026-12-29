@@ -83,6 +83,11 @@ function recordBytes(record) {
   return Buffer.from(JSON.stringify(record) + "\n");
 }
 
+export function restoreCompletionDigest(identity, observation) {
+  const bytes = recordBytes(completion(recordIdentity(identity), observation));
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
 async function recordPath(stack, operation) {
   if (typeof operation !== "string" || !uuidV4.test(operation))
     throw new Error("Invalid restore completion operation.");

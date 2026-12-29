@@ -5,6 +5,7 @@ import {
   reviewRestoredRoles,
   restoreQuarantinedArchive,
 } from "./lib/deployment-recovery-restore.mjs";
+import { invalidateTokens } from "./lib/deployment-token-invalidation.mjs";
 import { setupStack, loadStack } from "./lib/deployment-state.mjs";
 import {
   beginRecovery,
@@ -35,6 +36,7 @@ async function main() {
       "recovery-restore",
       "recovery-inspect",
       "recovery-inventory",
+      "recovery-invalidate-tokens",
       "recovery-review-roles",
     ].includes(mode)
   ) {
@@ -47,6 +49,7 @@ async function main() {
       "recovery-restore",
       "recovery-inspect",
       "recovery-inventory",
+      "recovery-invalidate-tokens",
       "recovery-review-roles",
     ].includes(mode)
       ? interruption().signal
@@ -72,9 +75,16 @@ async function main() {
           application: process.env.RECOVERY_REVIEW_APPLICATION,
           approval: process.env.RECOVERY_ROLE_APPROVAL,
           roleSignature: process.env.RECOVERY_ROLE_SIGNATURE,
+          invalidationApproval: process.env.RECOVERY_INVALIDATION_APPROVAL,
+          invalidationSignature: process.env.RECOVERY_INVALIDATION_SIGNATURE,
         };
         if (mode === "recovery-begin") await beginRecovery(stack, files);
-        else if (
+        else if (mode === "recovery-invalidate-tokens") {
+          const report = await invalidateTokens({ ...stack, signal }, files, {
+            signal,
+          });
+          console.log(JSON.stringify(report));
+        } else if (
           mode === "recovery-review-roles" ||
           mode === "recovery-inventory"
         ) {

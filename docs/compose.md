@@ -439,9 +439,97 @@ capability meanings, resource and scope bindings, application owners, callback
 addresses and credential ceilings separately. The command changes no grants
 and leaves the API and delivery workers offline.
 
+### Invalidate restored access tokens and refresh families
+
+Keep the API and workers stopped. This operation irreversibly revokes every
+unrevoked opaque access token and refresh family in the **quarantine database**,
+including expired rows. It preserves the source database, archive, earlier
+audit events, refresh members, expiry times and logout history. It does not
+replace credentials, release deliveries or restore a serving permit.
+
+Use an independently trusted archive with the supported Percona PostgreSQL 18
+schema. The checks on tables, keys, triggers and functions detect drift in the
+write path. They cannot establish the origin or safety of an arbitrary SQL dump.
+Maintain exclusive custody of the deployment host, PostgreSQL socket and
+Docker daemon throughout recovery.
+
+1. Run [inventory inspection](#inspect-the-recovery-inventory). Compare its
+   operation and archive digest with the original recovery request and retain
+   the completion digest independently. The counts describe import time.
+2. Have the enrolled recovery administrator review the affected deployment and
+   approve **both** token classes. Use a new JSON object containing exactly
+   the fields below. Use the deployment UUID, issuer, operation UUID and archive
+   digest from the verified request. Use the completion digest from inspection.
+   Replace all placeholders and choose current integer Unix times in seconds.
+   The validity interval includes issuance, excludes expiry and lasts at most
+   24 hours.
+3. Sign the exact UTF-8 bytes using the enrolled Ed25519 private key offline.
+   Keep the private key off the deployment host. Deliver the approval file
+   and its detached raw 64-byte signature through the trusted recovery channel.
+
+```json
+{
+  "action": "darkhorse.recovery.invalidate-tokens.v1",
+  "deployment": "<deployment UUID>",
+  "issuer": "https://identity.example.org",
+  "operation": "<operation UUID>",
+  "archive_sha256": "<64 lowercase hex characters>",
+  "completion_sha256": "<64 lowercase hex characters>",
+  "issued_at": 1800000000,
+  "expires_at": 1800003600
+}
+```
+
+With the original request and signature still available, run one batch.
+
+```sh
+make --silent stack-recovery-invalidate-tokens STACK=trial \
+  RECOVERY_REQUEST=/trusted/recovery/request.json \
+  RECOVERY_SIGNATURE=/trusted/recovery/request.sig \
+  RECOVERY_INVALIDATION_APPROVAL=/trusted/recovery/invalidation.json \
+  RECOVERY_INVALIDATION_SIGNATURE=/trusted/recovery/invalidation.sig
+```
+
+The command checks the original quarantine receipt and the new signature on
+each invocation. The stack lock serializes operations. The PostgreSQL
+administrator connects only to the maintenance database. It temporarily grants
+the operation-specific local login access to the quarantine database and
+membership in the restricted object-owner role. No application role receives
+access. PostgreSQL checks the approval window before opening the login and
+again inside the write transaction.
+
+Each invocation revokes up to 100 families and 100 access tokens under the
+security-state lock. Every transition and its corresponding audit event commit
+together. The command closes the login, removes its grants and verifies the
+original database seal before reporting a result.
+
+| Result                      | Operator action                                                                                                                                                                                   |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pending`                   | Repeat the command. A fresh approval for the same restore can renew an expired window.                                                                                                            |
+| `complete`                  | Retain the receipt. Only these two classes are complete. A retry returns the recorded result after verifying the seal and authorization.                                                          |
+| Failure or missing response | Keep service offline. Check the stack lock and running processes. Retry with valid proof once no competing operation remains. A committed row cannot generate a second revocation audit on retry. |
+
+The private stack directory contains an append-only journal named
+`token-invalidation-<operation>-<completion_sha256>`. Restore creates the
+empty directory before publishing its completion record. The first approval
+creates a `started-<approval_sha256>` directory. A successful final seal adds
+a nested `complete-<approval_sha256>` directory. Preserve these directories
+alongside the protected completion record. Never create missing markers by
+hand. A restore made before journal support requires a fresh quarantined
+restore to use this command.
+
+A hard interruption can leave the restricted socket login open. Ordinary
+inspection then fails. Confirm the previous operator and its database sessions
+have ended. Follow the stack lock procedure before retrying. Only an exact
+interrupted writer configuration with a pending journal and fresh valid proof
+can resume. The command first reseals that login. Unexpected grants, changed
+database identity or missing evidence require independent investigation.
+A host or cluster rollback can also roll back local evidence. Maintain external
+custody of recovery records and keep service closed if continuity is uncertain.
+
 ### Returning to service
 
-**Current support ends at inspection and scoped role comparison in quarantine.** A backup can predate a disabled account, a revoked client secret or a removed role. Restoring intact rows alone cannot establish who should have access today. Keep the original backup and its audit history intact.
+**Restored databases must remain quarantined after token invalidation.** A backup can predate a disabled account, a revoked client secret or a removed role. Restoring intact rows alone cannot establish who should have access today. Keep the original backup and its audit history intact.
 
 Darkhorse’s recovery design requires forced reauthentication and credential replacement. Reopening a deployment will require the following steps.
 

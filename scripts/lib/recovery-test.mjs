@@ -7,6 +7,7 @@ import { run } from "./command.mjs";
 import { compose } from "./deployment-operations.mjs";
 import { assertNoRecoveryObjects } from "./recovery-test-restore.mjs";
 import { prepareRecoveryRoleReview } from "./recovery-test-roles.mjs";
+import { prepareRecoveryInvalidation } from "./recovery-test-tokens.mjs";
 import {
   checkDamagedServingPermit,
   checkQuarantinedStarts,
@@ -19,8 +20,8 @@ const uuid =
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const encode = (value) => JSON.stringify(value) + "\n";
 
-function make(stack, target, paths) {
-  return run("make", ["--no-print-directory", "--silent", target], {
+function make(stack, target, paths, execute = run) {
+  return execute("make", ["--no-print-directory", "--silent", target], {
     env: { ...stack.env, STACK: stack.settings.name, ...paths },
     signal: stack.signal,
     ...captured,
@@ -307,12 +308,18 @@ export async function admitRecoveryFixture(
     make(stack, "stack-recovery-begin", { ...paths, ...overrides });
   const restore = (overrides) =>
     make(stack, "stack-recovery-restore", { ...paths, ...overrides });
-  const inspectTarget = (target) =>
-    make(stack, target, {
-      RECOVERY_ARCHIVE: undefined,
-      RECOVERY_REQUEST: paths.RECOVERY_REQUEST,
-      RECOVERY_SIGNATURE: paths.RECOVERY_SIGNATURE,
-    });
+  const inspectTarget = (target, extra, execute) =>
+    make(
+      stack,
+      target,
+      {
+        RECOVERY_ARCHIVE: undefined,
+        RECOVERY_REQUEST: paths.RECOVERY_REQUEST,
+        RECOVERY_SIGNATURE: paths.RECOVERY_SIGNATURE,
+        ...extra,
+      },
+      execute,
+    );
   const inspect = () => inspectTarget("stack-recovery-inspect");
   const inventory = () => inspectTarget("stack-recovery-inventory");
   async function checkInspectionSignature() {
@@ -437,14 +444,14 @@ export async function admitRecoveryFixture(
     fixture,
     value,
     roles,
-    (rolePaths) =>
-      make(stack, "stack-recovery-review-roles", {
-        RECOVERY_ARCHIVE: undefined,
-        RECOVERY_REQUEST: paths.RECOVERY_REQUEST,
-        RECOVERY_SIGNATURE: paths.RECOVERY_SIGNATURE,
-        ...rolePaths,
-      }),
+    (rolePaths) => inspectTarget("stack-recovery-review-roles", rolePaths),
   );
+  const invalidation = prepareRecoveryInvalidation(stack, fixture, value, {
+    inventory,
+    checkReceipt,
+    invalidate: (files, execute) =>
+      inspectTarget("stack-recovery-invalidate-tokens", files, execute),
+  });
   return {
     operation: value.operation,
     archiveDigest: sha,
@@ -454,5 +461,6 @@ export async function admitRecoveryFixture(
     checkInspectionSignature,
     checkReceipt,
     roleReview,
+    invalidation,
   };
 }

@@ -30,6 +30,7 @@ import {
 } from "./lib/logout-restore-fixture.mjs";
 import { requireQuarantine } from "./lib/restore-quarantine-fixture.mjs";
 import { seedRecoveryRoles } from "./lib/recovery-test-roles.mjs";
+import { recoveryTokenFixture } from "./lib/recovery-test-tokens.mjs";
 import {
   checkReplacedRestore,
   qualifyRestore,
@@ -462,7 +463,7 @@ async function transport(origin, ca) {
     captured,
   );
 }
-async function sso(origin, ca, principal, password) {
+async function sso(origin, ca, principal, password, refreshTokens) {
   const http = (path, options = {}) => httpsCall(origin, ca, path, options);
   let cookie = "";
   const browser = async (path, body) => {
@@ -507,6 +508,7 @@ async function sso(origin, ca, principal, password) {
     client: {
       name: "Compose client",
       active: true,
+      refresh_tokens: refreshTokens || undefined,
       redirect_uris: [`${origin}/callback`],
       resource_ids: [],
       scope_ids: [],
@@ -567,6 +569,11 @@ async function sso(origin, ca, principal, password) {
   assert.equal(issued.status, 200, "issued HTTP status");
   const tokens = JSON.parse(issued.text);
   assert.match(tokens.access_token, /^da_[a-f0-9]{64}$/);
+  if (refreshTokens)
+    assert.ok(
+      /^dr_[a-f0-9]{64}$/.test(tokens.refresh_token),
+      "SSO must issue a refresh token for recovery",
+    );
   const jwks = JSON.parse((await http("/jwks")).text);
   validateIdToken(tokens.id_token, jwks.keys, {
     ...expected,
@@ -859,6 +866,7 @@ async function archive(recovery) {
   }
   await stopped(stack);
   await sql(logoutRestoreFixture);
+  await sql(recoveryTokenFixture);
   await sql(restoreProbe);
   const roles = await seedRecoveryRoles(query);
   const logoutBefore = await readLogoutSnapshot(compose, stack, "darkhorse");
@@ -893,6 +901,7 @@ async function archive(recovery) {
     "authorization_codes",
     "access_tokens",
     "refresh_families",
+    "refresh_tokens",
     "oauth_consents",
     "consent_audit",
     "relying_party_sessions",
@@ -921,9 +930,11 @@ async function archive(recovery) {
       await readLogoutSnapshot(compose, stack, selected),
     );
   }
+  await admission.invalidation.qualify(database, query, logoutBefore);
+  await roles.assertRows(database);
   await checkReplacedRestore(stack, admission, database, query);
   console.log(
-    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import, rejection of an oversized role snapshot, restored lifecycle/audit/logout history, sealed restore inspection, read-only role review and same-name replacement rejection passed.",
+    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import, rejection of an oversized role snapshot, restored lifecycle/audit/logout history, sealed restore inspection, read-only role review, signed token invalidation with rollback and retry, and same-name replacement rejection passed.",
   );
 }
 
@@ -1297,7 +1308,7 @@ async function main() {
   if (recovery) await checkServingRecoveryLock(stack, recovery, query);
   const ca = await readFile(join(stack.directory, "secrets/ca.pem"));
   await transport(origin, ca);
-  const client = await sso(origin, ca, principal, password);
+  const client = await sso(origin, ca, principal, password, !performanceOnly);
   if (performanceOnly) {
     await composeRuntimeBenchmark(client, { principal, password });
     return;

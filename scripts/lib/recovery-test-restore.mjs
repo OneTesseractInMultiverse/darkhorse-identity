@@ -347,7 +347,7 @@ export async function qualifyRestore(
 
 export async function checkReplacedRestore(
   stack,
-  { operation, inspect, inventory, checkReceipt, roleReview },
+  { operation, inspect, inventory, checkReceipt, roleReview, invalidation },
   database,
   query,
 ) {
@@ -384,6 +384,9 @@ export async function checkReplacedRestore(
   );
   await roleReview.assertDenied(
     "the comparison must refuse a same-name replacement",
+  );
+  await invalidation.assertDenied(
+    "invalidation must refuse a same-name replacement",
   );
   assert.equal(await identity(database), replacementOid);
   assert.equal(await identity(saved), originalOid);

@@ -145,6 +145,12 @@ bounded row counts during import. Use it to identify credential stores and
 delivery queues that require reconciliation. It includes historical rows.
 A zero count cannot demonstrate that the backup includes a later revocation.
 
+[Signed token invalidation](compose.md#invalidate-restored-access-tokens-and-refresh-families)
+marks restored access tokens and refresh families revoked in bounded batches.
+It retains refresh members, earlier receipts and original expiry times. An
+interrupted batch may have committed. Retry under current approval to reconcile
+the remaining rows.
+
 Keep service quarantined until an independently trusted recovery administrator
 has reconciled current authority and invalidated restored credentials. The
 reopening design requires credential replacement and fresh authentication.

@@ -399,3 +399,72 @@ export async function reviewRoleEvidence(
   );
   return verifiedRoleReport(report, admission, snapshot, bytes);
 }
+
+// Keep the signed artifact separate from both the restore request and role
+// decisions. Compare the exact bytes independently of the verifier's output.
+export async function verifyTokenApproval(
+  stack,
+  { invalidationApproval, invalidationSignature },
+  admission,
+  completion,
+  options = {},
+) {
+  const bytes = await smallFile(invalidationApproval, 12288);
+  const signature = await smallFile(invalidationSignature, 64);
+  const denied = new Error("Token invalidation approval denied.");
+  if (signature.length !== 64) throw denied;
+  let approval, signed;
+  try {
+    approval = utf8.decode(bytes);
+    signed = JSON.parse(approval);
+  } catch {
+    throw denied;
+  }
+  if (
+    signed?.action !== "darkhorse.recovery.invalidate-tokens.v1" ||
+    Object.keys(signed).length !== 8
+  )
+    throw denied;
+  const input = JSON.stringify({
+    approval,
+    signature: signature.toString("base64"),
+  });
+  if (Buffer.byteLength(input) > 16384) throw denied;
+  const data = await nativeVerification(
+    stack,
+    "verify-invalidation",
+    input,
+    options,
+  );
+  if (data?.verified !== true || Object.keys(data).length !== 9) throw denied;
+  for (const field of [
+    "deployment",
+    "issuer",
+    "operation",
+    "archive_sha256",
+    "completion_sha256",
+    "issued_at",
+    "expires_at",
+  ]) {
+    if (!Object.hasOwn(signed, field) || data[field] !== signed[field])
+      throw denied;
+  }
+  const { issued_at, expires_at, approval_sha256 } = data;
+  const now = Math.floor(Date.now() / 1000);
+  if (
+    !Number.isSafeInteger(issued_at) ||
+    !Number.isSafeInteger(expires_at) ||
+    issued_at < 0 ||
+    issued_at > now ||
+    expires_at <= now ||
+    expires_at - issued_at > 86400 ||
+    data.deployment !== admission.deployment ||
+    data.operation !== admission.operation ||
+    data.issuer !== admission.issuer ||
+    data.archive_sha256 !== admission.archive_sha256 ||
+    data.completion_sha256 !== completion ||
+    approval_sha256 !== createHash("sha256").update(bytes).digest("hex")
+  )
+    throw denied;
+  return { issued_at, expires_at, approval_sha256 };
+}

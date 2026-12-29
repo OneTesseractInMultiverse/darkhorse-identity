@@ -12,6 +12,7 @@ import {
   roleReviewScope,
   readQuarantinedRoleSnapshot,
 } from "./deployment-role-snapshot.mjs";
+import { createInvalidationJournal } from "./deployment-invalidation-journal.mjs";
 import { readQuarantinedInventory } from "./deployment-recovery-inventory.mjs";
 import { requireRestoreIsolation } from "./deployment-recovery-access.mjs";
 
@@ -21,6 +22,7 @@ import {
 } from "./deployment-restore-identity.mjs";
 import {
   publishRestoreRecord,
+  restoreCompletionDigest,
   requireNoRestoreRecord,
   verifyRestoreRecord,
 } from "./deployment-restore-record.mjs";
@@ -363,11 +365,16 @@ export async function restoreQuarantinedArchive(
       )
         throw new Error("Quarantine database identity changed during restore.");
       signal?.throwIfAborted();
-      await publishRestoreRecord(
+      const identity = { ...admission, ...sealed };
+      // Create the empty external journal before the completion becomes
+      // visible. A missing journal cannot be reconstructed from the archive.
+      await createInvalidationJournal(
         stack,
-        { ...admission, ...sealed },
-        observation,
+        admission.operation,
+        restoreCompletionDigest(identity, observation),
       );
+      signal?.throwIfAborted();
+      await publishRestoreRecord(stack, identity, observation);
       return database;
     },
   );
