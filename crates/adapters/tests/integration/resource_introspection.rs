@@ -354,6 +354,7 @@ async fn late_old_cache_fill_cannot_restore_a_permission_after_a_newer_fill() {
 async fn redis_cache_outage_keeps_postgres_introspection_authoritative() {
     use darkhorse_application::tokens::{ManagedToken, Management, TokenManagementStore};
 
+    let container = fixture_cache_container();
     let (db, secret, digest) = fixture().await;
     let settings =
         darkhorse_adapters::redis_configuration::load(envbind::MapEnvironment::from_pairs([
@@ -377,6 +378,17 @@ async fn redis_cache_outage_keeps_postgres_introspection_authoritative() {
     );
     let store = db.store.clone().with_computation_cache(cache.clone());
     let check = || probe(&secret, Some(digest));
+    let capabilities = async || {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            store.introspect_resource(check(), ISSUER),
+        )
+        .await
+        .expect("introspection timed out")
+        .unwrap()
+        .expect("active resource token")
+        .capabilities
+    };
     let full = std::collections::BTreeSet::from([
         CapabilityId::from_u128(0x70).unwrap(),
         CapabilityId::from_u128(0x71).unwrap(),
@@ -389,27 +401,11 @@ async fn redis_cache_outage_keeps_postgres_introspection_authoritative() {
         full
     );
     assert_eq!(cache.outcomes().stored, 1);
-    assert_eq!(
-        store
-            .introspect_resource(check(), ISSUER)
-            .await
-            .unwrap()
-            .unwrap()
-            .capabilities,
-        full
-    );
+    assert_eq!(capabilities().await, full);
     assert_eq!(cache.outcomes().hit, 1);
 
-    redis_container("pause").await;
-    let while_unavailable = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        store.introspect_resource(check(), ISSUER),
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap();
-    assert_eq!(while_unavailable.capabilities, full);
+    redis_container(&container, "pause");
+    assert_eq!(capabilities().await, full);
 
     sqlx::query(
         "DELETE FROM role_capabilities WHERE capability_id='00000000-0000-0000-0000-000000000071'",
@@ -417,28 +413,15 @@ async fn redis_cache_outage_keeps_postgres_introspection_authoritative() {
     .execute(&db.pool)
     .await
     .unwrap();
-    let reduced = std::collections::BTreeSet::from([CapabilityId::from_u128(0x70).unwrap()]);
-    let after_reduction = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        store.introspect_resource(check(), ISSUER),
-    )
-    .await
-    .unwrap()
-    .unwrap()
-    .unwrap();
-    assert_eq!(after_reduction.capabilities, reduced);
+    let read_only = std::collections::BTreeSet::from([CapabilityId::from_u128(0x70).unwrap()]);
+    assert_eq!(capabilities().await, read_only);
     let unavailable = cache.outcomes();
     assert_eq!(unavailable.unavailable, 2);
     assert_eq!(unavailable.stored, 1);
     assert_eq!(unavailable.store_failed, 0);
 
-    redis_container("unpause").await;
-    let recovered = store
-        .introspect_resource(check(), ISSUER)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(recovered.capabilities, reduced);
+    redis_container(&container, "unpause");
+    assert_eq!(capabilities().await, read_only);
     assert!(cache.outcomes().stored >= 2);
 
     // Model the missing key after eviction. Change both role and scope so the
@@ -453,22 +436,40 @@ async fn redis_cache_outage_keeps_postgres_introspection_authoritative() {
     .execute(&db.pool)
     .await
     .unwrap();
-    let current = std::collections::BTreeSet::from([CapabilityId::from_u128(0x71).unwrap()]);
+    let write_only = std::collections::BTreeSet::from([CapabilityId::from_u128(0x71).unwrap()]);
     for _ in 0..2 {
-        assert_eq!(
-            store
-                .introspect_resource(check(), ISSUER)
-                .await
-                .unwrap()
-                .unwrap()
-                .capabilities,
-            current
-        );
+        assert_eq!(capabilities().await, write_only);
     }
     let refilled = cache.outcomes();
     assert_eq!(refilled.miss, before_eviction.miss + 1);
     assert_eq!(refilled.stored, before_eviction.stored + 1);
     assert_eq!(refilled.hit, before_eviction.hit + 1);
+
+    // Leave the write-only projection warm while changing primary authority.
+    sqlx::query(
+        "UPDATE scope_capabilities SET capability_id='00000000-0000-0000-0000-000000000070'
+         WHERE capability_id='00000000-0000-0000-0000-000000000071'",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    restart_fixture_cache(&container, settings).await;
+
+    // Keep the original pool. Its first request may encounter a closed socket.
+    // That request must use the primary without storing or retrying in Redis.
+    let mut expected = refilled;
+    assert_eq!(capabilities().await, read_only);
+    if cache.outcomes().unavailable != expected.unavailable {
+        expected.unavailable += 1;
+        assert_eq!(cache.outcomes(), expected);
+        assert_eq!(capabilities().await, read_only);
+    }
+    expected.miss += 1;
+    expected.stored += 1;
+    assert_eq!(cache.outcomes(), expected);
+    assert_eq!(capabilities().await, read_only);
+    expected.hit += 1;
+    assert_eq!(cache.outcomes(), expected);
 
     // Revoking this credential leaves the refilled policy projection current.
     // A verified Redis hit still requires a fresh primary token check.
@@ -504,8 +505,8 @@ async fn redis_cache_outage_keeps_postgres_introspection_authoritative() {
         );
     }
     let denied = cache.outcomes();
-    assert_eq!(denied.hit, refilled.hit + 2);
-    assert_eq!(denied.stored, refilled.stored);
+    assert_eq!(denied.hit, expected.hit + 2);
+    assert_eq!(denied.stored, expected.stored);
     remove_fixture_projection(digest).await;
     assert!(
         store
@@ -551,15 +552,65 @@ async fn remove_fixture_projection(digest: [u8; 32]) {
 }
 
 #[cfg(feature = "redis-tests")]
-async fn redis_container(operation: &str) {
+fn fixture_cache_container() -> String {
     let name = std::env::var("DARKHORSE_TEST_REDIS_CACHE_CONTAINER").unwrap();
-    assert!(name.starts_with("darkhorse-redis-test-") && name.ends_with("cache"));
+    let run = name
+        .strip_prefix("darkhorse-redis-test-")
+        .and_then(|suffix| suffix.strip_suffix("-cache"))
+        .expect("expected the disposable cache container");
+    assert!(run.len() == 16 && run.bytes().all(|byte| byte.is_ascii_hexdigit()));
+
+    // Both clients must target this run's published loopback port.
+    let port = std::process::Command::new("docker")
+        .args(["port", &name, "6379/tcp"])
+        .output()
+        .unwrap();
+    assert!(port.status.success());
+    let address = std::str::from_utf8(&port.stdout).unwrap().trim();
+    for variable in [
+        "DARKHORSE_REDIS_CACHE_URL",
+        "DARKHORSE_REDIS_CACHE_ADMIN_URL",
+    ] {
+        let url = url::Url::parse(&std::env::var(variable).unwrap()).unwrap();
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        assert_eq!(address, format!("127.0.0.1:{}", url.port().unwrap()));
+    }
+    name
+}
+
+#[cfg(feature = "redis-tests")]
+fn redis_container(name: &str, operation: &str) {
     let status = std::process::Command::new("docker")
-        .args([operation, &name])
+        .args([operation, name])
         .stdout(std::process::Stdio::null())
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+#[cfg(feature = "redis-tests")]
+async fn restart_fixture_cache(
+    name: &str,
+    settings: darkhorse_adapters::redis_configuration::RedisSettings,
+) {
+    use darkhorse_adapters::redis_infrastructure::RedisInfrastructure;
+    use std::time::Duration;
+
+    // Probe readiness independently so the application pool keeps its old socket.
+    let diagnostics = RedisInfrastructure::new(settings).unwrap();
+    let previous = diagnostics.inspect().await.cache.unwrap();
+    redis_container(name, "restart");
+    let restarted = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(identity) = diagnostics.inspect().await.cache {
+                break identity;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("restarted fixture cache did not become ready");
+    assert_ne!(restarted.run_id, previous.run_id);
 }
 
 fn registry(db: &Database) -> Service<PostgresStore, OsResourceEntropy> {

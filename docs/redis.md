@@ -140,6 +140,7 @@ measurements demonstrate a useful gain under the same security controls.
 ```sh
 make test-limiting
 make test-redis
+make test-redis-introspection
 make coverage-core
 make coverage-integration
 make test-mutation-limiting
@@ -148,6 +149,16 @@ make docker-build docker-redis-smoke
 ```
 
 Unit tests use source-defined inputs, fake ports and explicit clocks, with no services or settings. Integration tests require Docker and OpenSSL. The runner owns random Redis/PostgreSQL services, credentials, networks, ports, a private TLS test CA and a proxy that drops a committed write response. It cleans up only its resources. Private CA verification, wrong-host/untrusted-chain rejection, real socket ambiguity, multi-replica budgets, expiry, script reload, cardinality, partial cleanup, durable fence races, ACL/memory/partition/restart/promotion failures and lost state are exercised.
+
+`make test-redis-introspection` runs the resource introspection scenario also
+covered by `make test-redis`. It pauses the disposable cache during a role change
+and simulates eviction by deleting only the test token's projection. With a
+write-only projection cached, the test changes the scope to read-only in
+PostgreSQL and restarts the cache. An independent probe verifies a new Redis
+`run_id`. The original application pool must return read-only access on every
+request, including any request that encounters a closed connection. The test
+requires a cache miss, one successful refill and a verified hit. It then revokes
+the token and checks that both hits and a miss return an inactive result.
 
 Recovery boundary tests use explicit times. The disposable SQL owner's fixture advances the wait only after proving premature activation fails. No production configuration or command can bypass it. Host and image smoke checks exercise actual operator commands. `docker-redis-smoke` uses the non-root application image with a read-only filesystem and dropped capabilities.
 
