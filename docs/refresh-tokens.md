@@ -159,13 +159,33 @@ same disposable PostgreSQL database, limiter and HTTPS origin.
 Only the fixture has the database visibility to distinguish these outcomes.
 Clients with an uncertain result should start a new authorization flow.
 
+### Scheduled cleanup and graceful shutdown
+
+The same HTTPS suite exercises three scheduled sweeps in the disposable
+`browser_test` database. It runs on the normal one-minute interval. The fixture
+copies a revoked grant into expired history with distinct identifiers, keeping
+the production constraints and triggers enabled.
+
+1. A trigger scoped to the expired family raises an error after deletion.
+   The test checks the provider's retry message and verifies that the family,
+   its refresh member, its access token and the audit history survived.
+2. A PostgreSQL sequence records both attempts even when transactions roll
+   back. On the second attempt, the trigger pauses the deletion. The test
+   observes the active statement before sending `SIGTERM` to the same provider.
+   The process must exit successfully within two seconds. Removing the trigger
+   waits for the transaction to finish. The test then verifies rollback.
+3. A new provider starts against the same database. Its first scheduled sweep
+   must remove the expired family and both children. The other refresh grants
+   and the token audit history must remain unchanged.
+
+This check covers a provider shutdown during an active sweep. Database
+crashes and failover require separate tests.
+
 The functional implementation does not establish OIDC conformance, complete
 coverage, sustained performance or release readiness. [Issue #12](https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/12) retains those
-qualification items, including maintenance shutdown/failure injection and
-storage growth under sustained load. The restart checks cover two points in
-the provider lifecycle. Database crashes and failover remain untested by this
-fixture. Shared token-route abuse controls and broader release work remain
-tracked separately.
+qualification items, including cleanup lag and storage growth under sustained
+load. Shared token-route abuse controls and broader release work remain tracked
+separately.
 
 Protocol basis: [OAuth refresh requests](https://www.rfc-editor.org/rfc/rfc6749.html#section-6),
 [refresh-token security](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.14),

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { checkedResponse } from "./provider-disclosure.mjs";
 import { verifyRefreshRestarts } from "./refresh-restart-browser.mjs";
+import { verifyRefreshMaintenance } from "./refresh-maintenance-browser.mjs";
+import { refreshMaintenanceFixture } from "./refresh-maintenance-fixture.mjs";
 import {
   exchange,
   refresh,
@@ -211,6 +213,14 @@ export async function verifyRefresh({
   );
   assert.equal((await rotate(revoked.refresh_token)).status, 400);
   assert.equal((await userinfo(origin, ca, revoked.access_token)).status, 401);
+  await verifyRefreshMaintenance({
+    fixture: refreshMaintenanceFixture(runSql, client),
+    provider,
+    signal,
+  });
+  console.log(
+    "Scheduled refresh cleanup failure, same-process retry, graceful shutdown, rollback and restart passed.",
+  );
   console.log(
     "HTTPS refresh opt-in, rotation, purpose isolation, narrowed disclosure, interrupted rollback, lost response, provider restarts, replay and family revocation checks passed.",
   );

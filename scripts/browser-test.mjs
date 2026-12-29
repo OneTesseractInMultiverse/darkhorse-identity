@@ -21,6 +21,10 @@ import { runBenchmarkCommand } from "./lib/benchmark-command.mjs";
 import { restrictBenchmarkDatabase } from "./lib/benchmark-database.mjs";
 import { startProcess } from "./lib/process.mjs";
 import { interruptProvider } from "./lib/refresh-restart-browser.mjs";
+import {
+  refreshFailureMonitor,
+  terminateProvider,
+} from "./lib/refresh-maintenance-browser.mjs";
 import { seedSigning, verifyProvider } from "./lib/provider-browser.mjs";
 import { startDeployedLogoutReceiver } from "./lib/logout-jwks-browser-receiver.mjs";
 import { verifyDeployedJwks } from "./lib/logout-jwks-browser.mjs";
@@ -205,14 +209,19 @@ export async function verifyBrowser(
     const collectCleanupEvent = cleanupMonitoring
       ? createCleanupEventCollector(cleanupEvents)
       : undefined;
-    const launchServer = () =>
-      startProcess({
+    let refreshFailures;
+    const launchServer = () => {
+      refreshFailures = fullBrowser
+        ? refreshFailureMonitor(collectCleanupEvent)
+        : undefined;
+      return startProcess({
         command: executable,
         args: [],
         env: runtime,
         stdout: channel?.accept,
-        stderr: collectCleanupEvent,
+        stderr: refreshFailures?.accept ?? collectCleanupEvent,
       });
+    };
     server = launchServer();
     if (channel) void server.done.then(channel.close, channel.close);
     if (collectCleanupEvent)
@@ -226,6 +235,12 @@ export async function verifyBrowser(
     };
     await verifyReady();
     const provider = {
+      failures: () => refreshFailures.count(),
+      shutdown: async () => {
+        signal?.throwIfAborted();
+        await terminateProvider(server);
+        server = undefined;
+      },
       interrupt: async () => {
         signal?.throwIfAborted();
         await interruptProvider(server);
