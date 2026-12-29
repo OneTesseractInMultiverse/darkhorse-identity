@@ -15,10 +15,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
-  publishRestoreRecord,
+  publishRestoreRecord as publish,
   requireNoRestoreRecord,
   verifyRestoreRecord,
 } from "../../lib/deployment-restore-record.mjs";
+import { inventory } from "./recovery-inventory-fixture.mjs";
 
 const identity = {
   deployment: "e8b131ed-7aff-437d-b9d1-cb6fbf9a7520",
@@ -30,6 +31,10 @@ const identity = {
   database_oid: "4294967295",
 };
 const fileName = `restore-complete-${identity.operation}.json`;
+
+function publishRestoreRecord(stack, identity, snapshot) {
+  return publish(stack, identity, { inventory, snapshot });
+}
 
 function fixture() {
   return mkdtempDisposable(join(tmpdir(), "darkhorse-restore-record-"));
@@ -49,8 +54,9 @@ test("publication binds each verified field and persists one private read-only h
   assert.equal(info.mode & 0o7777, 0o400);
   assert.equal(info.nlink, 1);
   assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
-    version: 1,
+    version: 4,
     ...identity,
+    inventory,
   });
   await verifyRestoreRecord(
     stack,
@@ -137,9 +143,9 @@ test("malformed, incomplete, duplicated and oversized record bytes fail closed",
   for (const bytes of [
     "",
     valid.slice(0, -3),
-    valid.replace('"version":1', '"version":2'),
-    valid.replace('"version":1', '"version":0,"version":1'),
-    valid.replace('"version":1', '"secret":"do-not-disclose","version":1'),
+    valid.replace('"version":4', '"version":2'),
+    valid.replace('"version":4', '"version":0,"version":1'),
+    valid.replace('"version":4', '"secret":"do-not-disclose","version":1'),
     valid + " ".repeat(65536),
   ]) {
     await unlink(path);
@@ -241,21 +247,35 @@ test("a scoped completion binds one private snapshot, while older records remain
     policy_revision: "9223372036854775807",
     role_ids: [identity.operation],
   };
-  await publishRestoreRecord(stack, identity, snapshot);
-  const stored = JSON.parse(await readFile(join(temp.path, fileName), "utf8"));
-  assert.equal(stored.version, 2);
-  assert.deepEqual(stored.role_snapshot, snapshot);
-  assert.deepEqual(await verifyRestoreRecord(stack, identity), snapshot);
-  await assert.rejects(
-    verifyRestoreRecord(stack, { ...identity, database_oid: "1" }),
-    /completion record/,
-  );
-  await using older = await fixture();
-  await publishRestoreRecord({ directory: older.path }, identity);
-  assert.equal(
-    await verifyRestoreRecord({ directory: older.path }, identity),
-    undefined,
-  );
+  const path = join(temp.path, fileName);
+  for (const [version, role_snapshot] of [
+    [1, undefined],
+    [2, snapshot],
+    [
+      3,
+      {
+        ...snapshot,
+        principal_active: true,
+        application_active: false,
+        platform_administrator: true,
+        role_capabilities: [],
+      },
+    ],
+  ]) {
+    await writeFile(
+      path,
+      JSON.stringify({ version, ...identity, role_snapshot }) + "\n",
+      { mode: 0o400, flag: "wx" },
+    );
+    const result = await verifyRestoreRecord(stack, identity);
+    assert.deepEqual(result.snapshot, role_snapshot);
+    assert.equal(result.inventory, undefined);
+    await assert.rejects(
+      verifyRestoreRecord(stack, { ...identity, database_oid: "1" }),
+      /completion record/,
+    );
+    await unlink(path);
+  }
 });
 
 test("a complete authority observation is versioned and cannot be downgraded", async () => {
@@ -279,8 +299,11 @@ test("a complete authority observation is versioned and cannot be downgraded", a
   await publishRestoreRecord(stack, identity, snapshot);
   const path = join(temp.path, fileName);
   const stored = JSON.parse(await readFile(path, "utf8"));
-  assert.equal(stored.version, 3);
-  assert.deepEqual(await verifyRestoreRecord(stack, identity), snapshot);
+  assert.equal(stored.version, 4);
+  const result = await verifyRestoreRecord(stack, identity);
+  assert.deepEqual(result.snapshot, snapshot);
+  assert.deepEqual(result.inventory, inventory);
+  assert.ok((await lstat(path)).size <= 48 * 1024);
   await unlink(path);
   await writeFile(path, JSON.stringify({ ...stored, version: 2 }) + "\n", {
     mode: 0o400,
@@ -312,4 +335,55 @@ test("a malformed role snapshot cannot be published or read as a scoped completi
     verifyRestoreRecord(stack, identity),
     /completion record/i,
   );
+});
+
+test("publication and inspection reject absent, noncanonical and partial inventory evidence", async () => {
+  await using temp = await fixture();
+  const stack = { directory: temp.path };
+  const path = join(temp.path, fileName);
+  const { credentials, ...missing } = inventory;
+  const legacyScope = {
+    principal_id: identity.operation,
+    application_id: identity.deployment,
+    principal_revision: "1",
+    policy_revision: "2",
+    role_ids: [],
+  };
+  await assert.rejects(
+    publish(stack, identity, { inventory, snapshot: legacyScope }),
+  );
+  for (const value of [
+    undefined,
+    null,
+    missing,
+    { ...inventory, credentials: 10000 },
+    { ...inventory, extra: "private" },
+  ]) {
+    await assert.rejects(publish(stack, identity, { inventory: value }));
+    assert.deepEqual(await readdir(temp.path), []);
+    await writeFile(
+      path,
+      JSON.stringify({ version: 4, ...identity, inventory: value }) + "\n",
+      { mode: 0o400, flag: "wx" },
+    );
+    await assert.rejects(
+      verifyRestoreRecord(stack, identity),
+      /completion record/,
+    );
+    await unlink(path);
+  }
+  await publish(stack, identity, { inventory });
+  const text = await readFile(path, "utf8");
+  for (const changed of [
+    text.replace('"version":4', '"version":1'),
+    text.replace('"credentials":3', '"credentials":3,"credentials":3'),
+    text.replace('"credentials":3', '"credentials":3.0'),
+  ]) {
+    await unlink(path);
+    await writeFile(path, changed, { mode: 0o400, flag: "wx" });
+    await assert.rejects(
+      verifyRestoreRecord(stack, identity),
+      /completion record/,
+    );
+  }
 });

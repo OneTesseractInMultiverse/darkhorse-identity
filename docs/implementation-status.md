@@ -78,7 +78,7 @@ expand an existing token's claim ceiling.
 | [Redis computation cache](redis.md)                      | Partial     | Optional authenticated, revision-bound policy projections for OAuth resource introspection. Disabled by default                                                    | Operational metrics and matched comparisons with local caching and bypass                  |
 | [Retention](identity-retention.md)                       | Partial     | Bounded cleanup of expired authorization requests, terminal codes, legacy access tokens, refresh families and disposable logout work                               | Session, audit, consent and relying-party history policies                                 |
 | [Compose](compose.md)                                    | Implemented | Local HTTPS topology, private services, isolated database roles, account and catalog launchers, quiesced backup                                                    | Certificate lifecycle, upgrades and production topology                                    |
-| [Restore](compose.md#backup-and-quarantined-restoration) | Partial     | Signed quarantine admission, isolated import, sealed database inspection and read-only comparison for one principal and application                                | Credential replacement, wider reconciliation, queued deliveries and safe return to service |
+| [Restore](compose.md#backup-and-quarantined-restoration) | Partial     | Signed quarantine admission, isolated import, sealed database inspection, bounded inventory and read-only comparison for one principal and application             | Credential replacement, wider reconciliation, queued deliveries and safe return to service |
 | [Kubernetes](kubernetes.md)                              | Implemented | Explicit namespace and context, two-replica fixtures, network policies, operator and migrator Jobs, account and catalog launchers                                  | Multi-host failures and production network and storage qualification                       |
 
 Runtime database credentials retain broad application write privileges. The
@@ -89,8 +89,11 @@ The managed Compose command verifies the sealed snapshot before comparing it
 with a fresh, independently signed decision. A `v2` review compares up to 128
 direct roles and 256 role–capability pairs per side, principal and application
 activity, and platform-administrator membership. Earlier role-only snapshots
-require a `v1` approval. An unscoped restore permits inspection only. Neither
-report evaluates effective access, changes a grant or authorizes reopening.
+require a `v1` approval. New restores include a [bounded inventory](compose.md#inspect-the-recovery-inventory)
+of 44 tables even when no principal or application was selected. It counts
+retained rows, including revoked credentials, up to a lower bound of 10,000
+per table. Neither report evaluates effective access, changes a grant or
+authorizes reopening.
 The API and delivery workers stay offline.
 
 ## Schema inventory

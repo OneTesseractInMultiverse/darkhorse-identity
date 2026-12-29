@@ -260,8 +260,10 @@ restricted login runs `pg_restore` in one transaction. The restored object owner
 has no login and cannot grant connections to the database. Use a dump from a
 trusted source. Its SQL executes with the import role's authority. [PostgreSQL archive restoration](https://www.postgresql.org/docs/18/app-pgrestore.html).
 
-After PostgreSQL commits the import and the launcher seals the import login,
-the launcher checks that the cluster identifier and database OID still match
+After PostgreSQL commits the import, the restricted login captures a bounded
+inventory in a read-only transaction. If requested, it captures a scoped role
+observation in a separate read-only transaction. Keep other writers out of the
+target throughout. After sealing the login, the launcher checks that the cluster identifier and database OID still match
 the values read when it reserved the target. It writes an owner-only completion
 record named `restore-complete-<operation>.json` in the stack directory,
 outside the database backup and the mounted recovery directory. The record
@@ -302,9 +304,46 @@ refuses an existing target. The existence of a database alone cannot establish
 that the import completed. Keep the original archive and external quarantine
 receipt. If inspection finds a valid completion record, it can confirm the
 sealed restore even after a lost terminal acknowledgement. An import made with
-an older launcher has no completion record. Treat that target as unverified
+a launcher that predates completion records has no such evidence. Treat that target as unverified
 and retain it for independent review. The API and delivery workers stay offline
 after a successful import.
+
+### Inspect the recovery inventory
+
+Before planning credential replacement, check which kinds of records the
+backup retained. Use the same stack and original detached proof as for
+inspection. Keep the report with the protected recovery evidence.
+
+```sh
+make --silent stack-recovery-inventory STACK=trial \
+  RECOVERY_REQUEST=/trusted/recovery/request.json \
+  RECOVERY_SIGNATURE=/trusted/recovery/request.sig
+```
+
+The command repeats the seal and admission checks above. It reads the counts
+captured during import from the protected completion record without connecting
+to the restored database. The JSON report contains the schema version, operation
+UUID, approved archive SHA-256, SHA-256 of the exact completion file and
+`inventory`. Retain the file digest independently to compare subsequent reads.
+The original signature covers the archive request. The completion file and
+its digest depend on continued control of the host.
+
+The inventory covers 44 tables for accounts, credentials, application grants,
+sessions, tokens, signing keys, media and pending logout work. Each count
+includes **all retained rows**, including expired, revoked and finished records.
+An integer from 0 through 9,999 is exact at capture time. The string `"10000+"`
+means at least 10,000. The Compose rehearsal checks this bound against a
+fixture with more than 10,000 capabilities. For example, 20 rows in `refresh_tokens` can represent
+several generations of one family. These counts cannot establish how many
+credentials still work or whether any queued delivery is safe to send.
+
+New restores write version 4 records. Capture requires the supported table
+and primary-key layout, including the logout tables through migration 0044.
+An older or incompatible archive can finish importing and still fail capture.
+A failure leaves the target quarantined without a completion record. Retain
+the target and the original proof for investigation. Existing version 1–3
+records support their original inspection and review operations. An inventory
+request for those records fails without printing counts.
 
 ### Compare restored application roles with a current approval
 
@@ -331,9 +370,9 @@ uses a separate application with two roles and 257 role–capability pairs to
 verify overflow handling. The import can finish while snapshot capture fails.
 The database then stays quarantined with no completion record. Inspection and
 review must fail, and repeating the operation cannot overwrite the target. The original
-unscoped format supports inspection only. A role-only completion (version 2)
+unscoped format (version 1) supports inspection only. A role-only completion (version 2)
 still accepts the original `darkhorse.recovery.review-roles.v1` decision without
-status fields or capability pairs. New scoped completions (version 3) require
+status fields or capability pairs. Scoped completions in versions 3 and 4 require
 a v2 approval. A role-only decision cannot downgrade a full observation.
 
 Have the independent recovery administrator determine the **current status and

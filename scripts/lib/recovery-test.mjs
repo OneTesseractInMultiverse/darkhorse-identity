@@ -307,19 +307,23 @@ export async function admitRecoveryFixture(
     make(stack, "stack-recovery-begin", { ...paths, ...overrides });
   const restore = (overrides) =>
     make(stack, "stack-recovery-restore", { ...paths, ...overrides });
-  const inspect = () =>
-    make(stack, "stack-recovery-inspect", {
+  const inspectTarget = (target) =>
+    make(stack, target, {
       RECOVERY_ARCHIVE: undefined,
       RECOVERY_REQUEST: paths.RECOVERY_REQUEST,
       RECOVERY_SIGNATURE: paths.RECOVERY_SIGNATURE,
     });
+  const inspect = () => inspectTarget("stack-recovery-inspect");
+  const inventory = () => inspectTarget("stack-recovery-inventory");
   async function checkInspectionSignature() {
     await prepare(text, fixture.other);
     try {
-      const result = await inspect();
-      assert.notEqual(result.code, 0, "inspection must verify the signer");
-      assert.equal(result.stdout, "");
-      assert.match(result.stderr, /Recovery receipt verification failed\./);
+      for (const check of [inspect, inventory]) {
+        const result = await check();
+        assert.notEqual(result.code, 0, "inspection must verify the signer");
+        assert.equal(result.stdout, "");
+        assert.match(result.stderr, /Recovery receipt verification failed\./);
+      }
     } finally {
       await prepare(text);
     }
@@ -443,6 +447,8 @@ export async function admitRecoveryFixture(
   );
   return {
     operation: value.operation,
+    archiveDigest: sha,
+    inventory,
     restore,
     inspect,
     checkInspectionSignature,

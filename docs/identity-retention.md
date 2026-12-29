@@ -140,6 +140,11 @@ See [the Compose qualification and limits](compose.md#backup-and-quarantined-res
 A later revocation or permission reduction can be absent from a valid archive.
 The managed Compose recovery command verifies an archive-bound request against an Ed25519 key enrolled outside the backup. Its quarantine receipt survives process and container restarts. The managed restore verifies that receipt against the staged archive and imports the approved bytes into an operation-specific database for offline inspection. A scoped restore can retain one principal’s account status, administrator membership, application status, role assignments and role-to-capability mappings for comparison with a current independent approval. [Scoped role review](compose.md#compare-restored-application-roles-with-a-current-approval). [Recovery enrollment and procedure](compose.md#enroll-the-independent-recovery-administrator).
 
+The [recovery inventory](compose.md#inspect-the-recovery-inventory) records
+bounded row counts during import. Use it to identify credential stores and
+delivery queues that require reconciliation. It includes historical rows.
+A zero count cannot demonstrate that the backup includes a later revocation.
+
 Keep service quarantined until an independently trusted recovery administrator
 has reconciled current authority and invalidated restored credentials. The
 reopening design requires credential replacement and fresh authentication.

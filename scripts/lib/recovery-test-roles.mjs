@@ -17,9 +17,11 @@ async function seedOverflowScope(query, principal) {
       ('${first}','First overflow role'), ('${second}','Second overflow role');
     INSERT INTO role_applications(application_id,role_id) VALUES
       ('${application}','${first}'), ('${application}','${second}');
+    -- Saturate the inventory without granting any additional capabilities.
+    -- Only the first 129 are bound to the overflow application below.
     INSERT INTO capabilities(id,permission_key,meaning)
       SELECT gen_random_uuid(), 'recovery.overflow.' || n, 'Overflow fixture'
-      FROM generate_series(1,129) AS fixture(n);
+      FROM generate_series(1,10000) AS fixture(n);
     INSERT INTO capability_applications(application_id,capability_id)
       SELECT '${application}', c.id FROM generate_series(1,129) AS fixture(n)
       JOIN capabilities c ON c.permission_key = 'recovery.overflow.' || n;

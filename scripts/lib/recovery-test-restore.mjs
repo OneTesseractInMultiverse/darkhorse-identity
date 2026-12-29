@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { recoveryInventoryRelations } from "./deployment-recovery-inventory.mjs";
 import { compose } from "./deployment-operations.mjs";
 import { checkQuarantinedStarts } from "./recovery-test-serving.mjs";
 import {
@@ -118,10 +120,60 @@ async function interruptImport(stack, restore, query, database, owner, record) {
   assert.match(response.stderr, /Quarantine import failed\./);
 }
 
+async function requireInventoryDenial(inventory, reason) {
+  const result = await inventory();
+  assert.notEqual(result.code, 0);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, reason);
+}
+
+// Only the trusted disposable fixture reads its restored rows directly.
+// Use ordinary independent counts to check the bounded operator report.
+async function checkInventory(
+  query,
+  database,
+  record,
+  { operation, archiveDigest, inventory },
+) {
+  const columns = recoveryInventoryRelations.map(
+    (table) => `(SELECT count(*) FROM public.${table}) AS ${table}`,
+  );
+  const counts = JSON.parse(
+    await query(
+      `SELECT row_to_json(t) FROM (SELECT ${columns.join(",")}) t`,
+      database,
+    ),
+  );
+  assert.ok(counts.principals > 0 && counts.principal_roles > 0);
+  assert.ok(counts.capabilities > 10000, "exercise the inventory lower bound");
+  for (const table of recoveryInventoryRelations)
+    if (counts[table] >= 10000) counts[table] = "10000+";
+  const expected = {
+    schema_version: 1,
+    operation,
+    archive_sha256: archiveDigest,
+    completion_sha256: createHash("sha256")
+      .update(await readFile(record))
+      .digest("hex"),
+    inventory: counts,
+  };
+  for (let attempt = 0; attempt < 2; ++attempt) {
+    const report = await inventory();
+    assert.equal(
+      report.code,
+      0,
+      "fresh inventory process must verify the sealed target",
+    );
+    assert.equal(report.stdout, JSON.stringify(expected) + "\n");
+  }
+}
+
 export async function qualifyRestore(
   stack,
   {
     operation,
+    archiveDigest,
+    inventory,
     restore,
     inspect,
     checkInspectionSignature,
@@ -172,6 +224,10 @@ export async function qualifyRestore(
     assert.equal(incomplete.stdout, "");
     assert.match(
       incomplete.stderr,
+      /Missing protected restore completion record\./,
+    );
+    await requireInventoryDenial(
+      inventory,
       /Missing protected restore completion record\./,
     );
     await roleReview.assertDenied(
@@ -246,6 +302,11 @@ export async function qualifyRestore(
   assert.equal(info.uid, process.geteuid());
   assert.equal(info.mode & 0o7777, 0o400);
   await checkInspectionSignature();
+  await checkInventory(query, database, record, {
+    operation,
+    archiveDigest,
+    inventory,
+  });
   const inspected = await inspect();
   assert.equal(inspected.code, 0, "fresh process must verify sealed restore");
   assert.equal(
@@ -286,7 +347,7 @@ export async function qualifyRestore(
 
 export async function checkReplacedRestore(
   stack,
-  { operation, inspect, checkReceipt, roleReview },
+  { operation, inspect, inventory, checkReceipt, roleReview },
   database,
   query,
 ) {
@@ -315,6 +376,10 @@ export async function checkReplacedRestore(
   assert.equal(replaced.stdout, "");
   assert.match(
     replaced.stderr,
+    /Restore completion record does not match the verified identity\./,
+  );
+  await requireInventoryDenial(
+    inventory,
     /Restore completion record does not match the verified identity\./,
   );
   await roleReview.assertDenied(

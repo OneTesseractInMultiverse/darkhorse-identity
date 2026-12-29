@@ -1,8 +1,13 @@
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { link, lstat, open, unlink } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { syncDirectory } from "./deployment-recovery.mjs";
-import { canonicalRoleSnapshot } from "./deployment-role-snapshot.mjs";
+import { canonicalRecoveryInventory } from "./deployment-recovery-inventory.mjs";
+import {
+  canonicalAuthoritySnapshot,
+  canonicalRoleSnapshot,
+} from "./deployment-role-snapshot.mjs";
 
 const uuidV4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -21,7 +26,7 @@ function positiveDecimal(value, maximum) {
   return /^[1-9][0-9]{0,19}$/.test(value) && BigInt(value) <= maximum;
 }
 
-function recordBytes(identity, snapshot) {
+function recordIdentity(identity) {
   if (
     !identity ||
     typeof identity !== "object" ||
@@ -49,12 +54,32 @@ function recordBytes(identity, snapshot) {
   // Fixed field order also lets verification reject duplicate keys and trailing bytes.
   const record = { version: 1 };
   for (const key of fields) record[key] = identity[key];
-  if (snapshot !== undefined) {
-    record.role_snapshot = canonicalRoleSnapshot(snapshot);
-    record.version = Object.hasOwn(record.role_snapshot, "role_capabilities")
-      ? 3
-      : 2;
-  }
+  return record;
+}
+
+function completion(record, { inventory, snapshot }) {
+  record.version = 4;
+  record.inventory = canonicalRecoveryInventory(inventory);
+  if (snapshot !== undefined)
+    record.role_snapshot = canonicalAuthoritySnapshot(snapshot);
+  return record;
+}
+
+// Versions 1–3 are read-only. Never infer inventory from an absent field.
+function canonicalRecord(record, stored) {
+  if (stored.version === 4)
+    return completion(record, {
+      inventory: stored.inventory,
+      snapshot: stored.role_snapshot,
+    });
+  if (stored.version === 1) return record;
+  const snapshot = canonicalRoleSnapshot(stored.role_snapshot);
+  record.version = Object.hasOwn(snapshot, "role_capabilities") ? 3 : 2;
+  record.role_snapshot = snapshot;
+  return record;
+}
+
+function recordBytes(record) {
   return Buffer.from(JSON.stringify(record) + "\n");
 }
 
@@ -95,8 +120,8 @@ export async function requireNoRestoreRecord(stack, operation) {
 // The coordinator holds the stack lock and calls this only after import and seal.
 // Never adopt a staged record on retry. A crash between link and unlink leaves
 // two names for the inode, which verification rejects.
-export async function publishRestoreRecord(stack, identity, snapshot) {
-  const bytes = recordBytes(identity, snapshot);
+export async function publishRestoreRecord(stack, identity, observation) {
+  const bytes = recordBytes(completion(recordIdentity(identity), observation));
   const path = await recordPath(stack, identity.operation);
   await requireAbsent(path);
   const pending = path + ".pending";
@@ -119,8 +144,8 @@ export async function publishRestoreRecord(stack, identity, snapshot) {
 }
 
 export async function verifyRestoreRecord(stack, identity) {
-  const legacy = recordBytes(identity);
-  const path = await recordPath(stack, identity.operation);
+  const verified = recordIdentity(identity);
+  const path = await recordPath(stack, verified.operation);
   await requireAbsent(path + ".pending");
   const flags =
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -152,18 +177,18 @@ export async function verifyRestoreRecord(stack, identity) {
   }
   const after = await reader.stat({ bigint: true });
   if (before.ctimeNs !== after.ctimeNs) throw new Error(mismatch);
-  let snapshot;
-  if (!actual.equals(legacy)) {
-    try {
-      const stored = JSON.parse(actual);
-      if (![2, 3].includes(stored.version)) throw new Error();
-      snapshot = canonicalRoleSnapshot(stored.role_snapshot);
-      if (!actual.equals(recordBytes(identity, snapshot))) throw new Error();
-    } catch {
-      throw new Error(mismatch);
-    }
+  let record;
+  try {
+    record = canonicalRecord(verified, JSON.parse(actual));
+    if (!actual.equals(recordBytes(record))) throw new Error();
+  } catch {
+    throw new Error(mismatch);
   }
   // Ensure the final unlink is durable even after interruption of the publisher.
   await syncDirectory(dirname(path));
-  return snapshot;
+  return {
+    snapshot: record.role_snapshot,
+    inventory: record.inventory,
+    completion_sha256: createHash("sha256").update(actual).digest("hex"),
+  };
 }

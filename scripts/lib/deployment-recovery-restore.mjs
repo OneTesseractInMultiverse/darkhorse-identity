@@ -12,6 +12,7 @@ import {
   roleReviewScope,
   readQuarantinedRoleSnapshot,
 } from "./deployment-role-snapshot.mjs";
+import { readQuarantinedInventory } from "./deployment-recovery-inventory.mjs";
 import { requireRestoreIsolation } from "./deployment-recovery-access.mjs";
 
 import {
@@ -294,6 +295,7 @@ async function importAndSeal(
       signal,
       finishEvenIfCancelled,
     );
+    const inventory = await readQuarantinedInventory(stack, database, options);
     if (scope) {
       const observation = await readQuarantinedRoleSnapshot(
         stack,
@@ -301,8 +303,9 @@ async function importAndSeal(
         scope,
         options,
       );
-      return { ...scope, ...observation };
+      return { inventory, snapshot: { ...scope, ...observation } };
     }
+    return { inventory };
   } finally {
     try {
       await administrativeSql(
@@ -344,7 +347,7 @@ export async function restoreQuarantinedArchive(
       await requireRestoreIsolation(stack, database, options);
       const reserved = await reserveTarget(stack, database, options);
       await prepareTarget(stack, database, owner, options);
-      const snapshot = await importAndSeal(
+      const observation = await importAndSeal(
         stack,
         database,
         owner,
@@ -360,7 +363,11 @@ export async function restoreQuarantinedArchive(
       )
         throw new Error("Quarantine database identity changed during restore.");
       signal?.throwIfAborted();
-      await publishRestoreRecord(stack, { ...admission, ...sealed }, snapshot);
+      await publishRestoreRecord(
+        stack,
+        { ...admission, ...sealed },
+        observation,
+      );
       return database;
     },
   );
@@ -378,15 +385,32 @@ async function verifiedRestore(stack, { request, signature }, options = {}) {
   const { database } = targetNames(admission.operation);
   await requireRestoreIsolation(stack, database, options);
   const sealed = await readSealedRestoreIdentity(stack, database, options);
-  const snapshot = await verifyRestoreRecord(stack, {
+  const observation = await verifyRestoreRecord(stack, {
     ...admission,
     ...sealed,
   });
-  return { database, admission, snapshot };
+  return { database, admission, ...observation };
 }
 
 export async function inspectQuarantinedRestore(stack, files, options = {}) {
   return (await verifiedRestore(stack, files, options)).database;
+}
+
+export async function inspectRecoveryInventory(stack, files, options = {}) {
+  const { admission, inventory, completion_sha256 } = await verifiedRestore(
+    stack,
+    files,
+    options,
+  );
+  if (!inventory)
+    throw new Error("This restore has no captured recovery inventory.");
+  return {
+    schema_version: 1,
+    operation: admission.operation,
+    archive_sha256: admission.archive_sha256,
+    completion_sha256,
+    inventory,
+  };
 }
 
 export async function reviewRestoredRoles(stack, files, options = {}) {

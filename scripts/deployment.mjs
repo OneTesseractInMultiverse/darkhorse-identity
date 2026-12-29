@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import {
   inspectQuarantinedRestore,
+  inspectRecoveryInventory,
   reviewRestoredRoles,
   restoreQuarantinedArchive,
 } from "./lib/deployment-recovery-restore.mjs";
@@ -33,6 +34,7 @@ async function main() {
       "recovery-begin",
       "recovery-restore",
       "recovery-inspect",
+      "recovery-inventory",
       "recovery-review-roles",
     ].includes(mode)
   ) {
@@ -44,6 +46,7 @@ async function main() {
     const signal = [
       "recovery-restore",
       "recovery-inspect",
+      "recovery-inventory",
       "recovery-review-roles",
     ].includes(mode)
       ? interruption().signal
@@ -71,12 +74,15 @@ async function main() {
           roleSignature: process.env.RECOVERY_ROLE_SIGNATURE,
         };
         if (mode === "recovery-begin") await beginRecovery(stack, files);
-        else if (mode === "recovery-review-roles") {
-          const report = await reviewRestoredRoles(
-            { ...stack, signal },
-            files,
-            { signal },
-          );
+        else if (
+          mode === "recovery-review-roles" ||
+          mode === "recovery-inventory"
+        ) {
+          const read =
+            mode === "recovery-inventory"
+              ? inspectRecoveryInventory
+              : reviewRestoredRoles;
+          const report = await read({ ...stack, signal }, files, { signal });
           console.log(JSON.stringify(report));
         } else if (mode === "recovery-inspect") {
           const database = await inspectQuarantinedRestore(

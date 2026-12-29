@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmod,
   mkdtemp,
   open,
   readFile,
@@ -13,6 +15,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { inventory } from "./recovery-inventory-fixture.mjs";
 import { restoreQuarantinedArchive } from "../../lib/deployment-recovery-restore.mjs";
 
 const operation = "82ed9a1c-2cab-4570-a14f-c669542da2c8";
@@ -82,6 +86,16 @@ if (args.includes("ps")) {
     if (scenario === "unsealed" && sql.includes("REVOKE CONNECT ON DATABASE")) process.exit(3);
   } else if (args.includes("-qAt") && role === db) {
     const input = fs.readFileSync(0, "utf8");
+    if (input.includes("FROM ONLY public.access_tokens LIMIT 10000")) {
+      log({step:"inventory"});
+      if (scenario === "bad-inventory") {
+        console.error("private-archive");
+        console.log("private-rows");
+        process.exit(3);
+      }
+      console.log(process.env.COUNTS);
+      process.exit(0);
+    }
     log({step:"snapshot",sql:input});
     if (scenario === "bad-snapshot") process.exit(3);
     console.log("0|11|{}|t|t|f|{}");
@@ -112,6 +126,9 @@ if (args.includes("ps")) {
       PATH: dir + ":" + process.env.PATH,
       CALLS: log,
       SCENARIO: scenario,
+      COUNTS: Object.values(inventory)
+        .map((n) => (n === "10000+" ? 10000 : n))
+        .join("|"),
       ARCHIVE: paths.archive,
       REQUEST: paths.request,
       ACK: join(dir, "ack"),
@@ -132,6 +149,11 @@ if (args.includes("ps")) {
         request: paths.request,
         signature: paths.signature,
       });
+    },
+    async inventory() {
+      const { inspectRecoveryInventory } =
+        await import("../../lib/deployment-recovery-restore.mjs");
+      return inspectRecoveryInventory(stack, paths);
     },
     async calls() {
       return (await readFile(log, "utf8"))
@@ -234,14 +256,32 @@ test("restore uses the verified anonymous bytes and a per-operation unprivileged
     new RegExp("GRANT CREATE ON DATABASE " + database + " TO " + owner),
   );
   assert.match(
-    calls[i + 1].sql,
+    calls[i + 2].sql,
     new RegExp("ALTER ROLE " + database + " NOLOGIN"),
   );
   const record = join(f.dir, `restore-complete-${operation}.json`);
-  assert.ok(await readFile(record, "utf8"));
+  assert.equal(calls[i + 1].step, "inventory");
+  const completion = await readFile(record);
+  assert.deepEqual(JSON.parse(completion).inventory, inventory);
+  assert.equal(JSON.parse(completion).version, 4);
+  const expected = {
+    schema_version: 1,
+    operation,
+    archive_sha256: digest,
+    completion_sha256: createHash("sha256").update(completion).digest("hex"),
+    inventory,
+  };
+  assert.deepEqual(await f.inventory(), expected);
+  assert.deepEqual(await f.inventory(), expected);
+  assert.equal(
+    (await f.calls()).filter((c) => c.step === "inventory").length,
+    1,
+  );
+  assert.ok(completion.equals(await readFile(record)));
   assert.equal(await f.inspect(), database);
   await writeFile(f.paths.signature, Buffer.alloc(64, 1));
   await assert.rejects(f.inspect(), /completion record/i);
+  await assert.rejects(f.inventory(), /completion record/i);
   await writeFile(f.paths.signature, Buffer.alloc(64));
   await rm(record);
   await assert.rejects(f.inspect(), /missing.*completion record/i);
@@ -383,7 +423,9 @@ test("scoped capture uses the existing import window and only publishes after re
         platform_administrator: false,
         role_capabilities: [],
       });
-      assert.equal(record.version, 3);
+      assert.equal(record.version, 4);
+      assert.deepEqual(record.inventory, inventory);
+      assert.deepEqual((await f.inventory()).inventory, inventory);
       assert.equal(await f.inspect(), database);
     } else {
       await assert.rejects(f.restore(scope), /snapshot/);
@@ -402,4 +444,56 @@ test("scoped capture uses the existing import window and only publishes after re
         .some((c) => c.sql?.includes("REVOKE CONNECT ON DATABASE")),
     );
   }
+});
+
+test("an unreadable inventory seals the login, withholds diagnostics and prevents publication", async (t) => {
+  const f = await fixture(t, "bad-inventory");
+  await assert.rejects(f.restore(), (err) => {
+    assert.match(err.message, /Cannot confirm recovery inventory/);
+    assert.doesNotMatch(err.message, /private/);
+    return true;
+  });
+  const calls = await f.calls();
+  assert.equal(calls.at(-2).step, "inventory");
+  assert.match(calls.at(-1).sql, /REVOKE CONNECT ON DATABASE/);
+  assert.equal(
+    (await readdir(f.dir)).some((name) => name.startsWith("restore-complete-")),
+    false,
+  );
+  await assert.rejects(f.inventory(), /missing.*completion record/i);
+});
+
+test("legacy inspection never invents zero counts or reopens a restored database", async (t) => {
+  const f = await fixture(t, "valid");
+  await f.restore();
+  const path = join(f.dir, `restore-complete-${operation}.json`);
+  const { inventory: counts, ...legacy } = JSON.parse(await readFile(path));
+  assert.ok(counts);
+  await chmod(path, 0o600);
+  await writeFile(path, JSON.stringify({ ...legacy, version: 1 }) + "\n");
+  await chmod(path, 0o400);
+  assert.equal(await f.inspect(), database);
+  await assert.rejects(f.inventory(), /no captured recovery inventory/i);
+  assert.equal(
+    (await f.calls()).filter((c) => c.step === "inventory").length,
+    1,
+  );
+});
+
+test("inventory accepts recovery files only through the managed environment", async () => {
+  const result = spawnSync(
+    process.execPath,
+    [
+      fileURLToPath(new URL("../../deployment.mjs", import.meta.url)),
+      "recovery-inventory",
+      "unexpected",
+    ],
+    { encoding: "utf8", timeout: 5000 },
+  );
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(
+    result.stderr,
+    /Select the stack and recovery input files via the environment/,
+  );
 });

@@ -332,3 +332,26 @@ test("malformed targets/scopes cannot start the client and failed queries discar
     );
   }
 });
+
+test("cancellation prevents the snapshot reader from starting or accepting a late result", async () => {
+  for (const alreadyAborted of [true, false]) {
+    const controller = new AbortController();
+    let invoked = false;
+    if (alreadyAborted) controller.abort();
+    await assert.rejects(
+      readQuarantinedRoleSnapshot(
+        { signal: controller.signal },
+        database,
+        scope,
+        {},
+        async () => {
+          invoked = true;
+          controller.abort();
+          return { code: 0, stdout: row([]) };
+        },
+      ),
+      /Cannot confirm role snapshot/,
+    );
+    assert.equal(invoked, !alreadyAborted);
+  }
+});

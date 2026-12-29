@@ -532,7 +532,9 @@ stack-recovery-restore: ## Compose: restore the admitted archive into a new quar
 	@$(NODE) scripts/deployment.mjs recovery-restore
 stack-recovery-inspect: ## Compose: verify a sealed restore with its original RECOVERY_REQUEST and RECOVERY_SIGNATURE
 	@$(NODE) scripts/deployment.mjs recovery-inspect
-.PHONY: stack-recovery-review-roles
+.PHONY: stack-recovery-inventory stack-recovery-review-roles
+stack-recovery-inventory: ## Compose: verify and print bounded restore counts with RECOVERY_REQUEST and RECOVERY_SIGNATURE
+	@$(NODE) scripts/deployment.mjs recovery-inventory
 stack-recovery-review-roles: ## Compose: compare captured role assignments with a signed independent approval
 	@$(NODE) scripts/deployment.mjs recovery-review-roles
 stack-signing-status: ## Compose: inspect signing inventory using an explicit operator container
