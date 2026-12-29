@@ -257,6 +257,33 @@ async fn cache_outage_is_a_bounded_non_storing_miss_and_recovers_after_unpause()
 }
 
 #[tokio::test]
+async fn stalled_cold_cache_fill_times_out_without_granting_a_second_lease() {
+    let _serial = SERIAL.lock().await;
+    let key = ComputationCacheKey {
+        resource: ResourceId::from_u128(uuid::Uuid::new_v4().as_u128()).unwrap(),
+        token_digest: [0x44; 32],
+    };
+    let cache = RedisComputationCache::from_settings(&configuration(vec![]), &[0x29; 32]).unwrap();
+    let first = cache.lookup(key).await;
+    assert!(first.may_store());
+    let waiting = tokio::time::timeout(Duration::from_secs(1), cache.lookup(key))
+        .await
+        .expect("a stalled fill must not block the reader indefinitely");
+    assert!(waiting.entry.is_none());
+    assert!(!waiting.may_store());
+    let outcomes = cache.outcomes();
+    assert_eq!(outcomes.miss, 2);
+    assert_eq!(outcomes.coalesced, 0);
+    assert_eq!(outcomes.coalesce_timeout, 1);
+    assert_eq!(outcomes.stored, 0);
+
+    drop(first);
+    let retry = cache.lookup(key).await;
+    assert!(retry.entry.is_none());
+    assert!(retry.may_store());
+}
+
+#[tokio::test]
 async fn concurrent_cold_cache_reads_share_a_completed_fill() {
     let _serial = SERIAL.lock().await;
     let resource = ResourceId::from_u128(uuid::Uuid::new_v4().as_u128()).unwrap();
@@ -278,28 +305,31 @@ async fn concurrent_cold_cache_reads_share_a_completed_fill() {
         },
         payload: br#"{"projection":true}"#.to_vec(),
     };
-    let cache = std::sync::Arc::new(
-        RedisComputationCache::from_settings(&configuration(vec![]), &[0x29; 32]).unwrap(),
-    );
+    let cache = RedisComputationCache::from_settings(&configuration(vec![]), &[0x29; 32]).unwrap();
     let first = cache.lookup(key).await;
     assert!(first.may_store());
     assert_eq!(cache.outcomes().miss, 1);
 
-    let cache_reader = std::sync::Arc::clone(&cache);
-    let second = tokio::spawn(async move { cache_reader.lookup(key).await });
-    for _ in 0..1000 {
+    // Poll the actual lookup through its Redis miss. Keep it suspended on
+    // the lease while publishing the fill. An independently scheduled task
+    // could exhaust the 10 ms wait before the writer is scheduled.
+    let mut second = cache.lookup(key);
+    let queued = std::future::poll_fn(|cx| {
+        assert!(second.as_mut().poll(cx).is_pending());
         if cache.outcomes().miss == 2 {
-            break;
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
         }
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(cache.outcomes().miss, 2);
+    });
+    tokio::time::timeout(Duration::from_secs(1), queued)
+        .await
+        .expect("second reader did not reach the pending fill");
 
     cache.store(key, entry.clone()).await;
     drop(first);
     let coalesced = tokio::time::timeout(Duration::from_secs(1), second)
         .await
-        .unwrap()
         .unwrap();
     assert!(!coalesced.may_store());
     assert!(coalesced.entry.is_some_and(|cached| {
