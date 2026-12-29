@@ -81,6 +81,9 @@ pub(super) enum Recovery {
     /// Compare a supplied snapshot. Use make stack-recovery-review-roles to verify its origin.
     #[command(hide = true)]
     ReviewRoles,
+    /// Verify the signed approval without invalidating any tokens.
+    #[command(hide = true)]
+    VerifyInvalidation,
 }
 
 #[derive(Args)]

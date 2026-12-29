@@ -1,6 +1,24 @@
-use super::{Action, Decision, decide};
+use super::{Action, Decision, decide, require_current_approval};
 use super::{RoleComparison, ScopedAuthority, ScopedRoles, compare_authority, compare_roles};
 use darkhorse_domain::identity::{ApplicationId, CapabilityId, PrincipalId, RoleId};
+
+#[test]
+fn approval_is_current_only_in_a_half_open_window_of_at_most_one_day() {
+    for now in [100, 86_499] {
+        assert!(require_current_approval(100, 86_500, now).is_ok());
+    }
+    assert!(require_current_approval(u64::MAX - 1, u64::MAX, u64::MAX - 1).is_ok());
+    for (issued, expires, now) in [
+        (100, 200, 99),
+        (100, 200, 200),
+        (100, 100, 100),
+        (200, 100, 150),
+        (100, 86_501, 100),
+        (0, u64::MAX, 1),
+    ] {
+        assert!(require_current_approval(issued, expires, now).is_err());
+    }
+}
 
 #[test]
 fn a_serving_permit_allows_serving_or_a_new_fence() {

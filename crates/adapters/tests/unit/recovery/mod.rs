@@ -9,6 +9,7 @@ use std::{
 };
 use uuid::Uuid;
 
+mod invalidation;
 mod roles;
 
 const DEPLOYMENT: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";

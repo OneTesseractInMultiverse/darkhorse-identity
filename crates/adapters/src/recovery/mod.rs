@@ -1,8 +1,10 @@
 //! Local recovery custody, independent of the archived database.
 mod control;
+mod invalidation;
 mod proof;
 mod roles;
 
+pub(crate) use invalidation::verify_invalidation;
 pub(crate) use roles::review_roles;
 
 use control::Control;

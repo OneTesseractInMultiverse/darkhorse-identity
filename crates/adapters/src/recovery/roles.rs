@@ -1,15 +1,15 @@
-use super::{CONTROL_DIR, LockedRequest, REQUEST_DENIED, bounded, proof};
+use super::{
+    CONTROL_DIR, LockedRequest, REQUEST_DENIED, bounded,
+    proof::{self, decode, object},
+};
 use darkhorse_application::recovery::{
     Denied, ScopedAuthority, ScopedRoles, compare_authority, compare_roles,
 };
 use darkhorse_domain::identity::{ApplicationId, CapabilityId, PrincipalId, RoleId};
-use serde::{
-    Deserialize, Deserializer,
-    de::{DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer},
-};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{env, fmt, io::Read, marker::PhantomData, path::Path, time::UNIX_EPOCH};
+use std::{env, io::Read, path::Path, time::UNIX_EPOCH};
 use uuid::Uuid;
 
 const V1: &str = "darkhorse.recovery.review-roles.v1";
@@ -83,31 +83,6 @@ fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     decoder: D,
 ) -> Result<Option<T>, D::Error> {
     T::deserialize(decoder).map(Some)
-}
-
-// Serde structs also accept positional arrays by default. Require named fields
-// at each object boundary while preserving duplicate-field detection.
-fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
-    struct Object<T>(PhantomData<T>);
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
-        type Value = T;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("an object")
-        }
-
-        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
-            T::deserialize(MapAccessDeserializer::new(map))
-        }
-    }
-    deserializer.deserialize_map(Object(PhantomData))
-}
-
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Denied> {
-    let mut decoder = serde_json::Deserializer::from_slice(bytes);
-    let result = object(&mut decoder).map_err(|_| Denied)?;
-    decoder.end().map_err(|_| Denied)?;
-    Ok(result)
 }
 
 fn id(text: &str) -> Result<u128, Denied> {

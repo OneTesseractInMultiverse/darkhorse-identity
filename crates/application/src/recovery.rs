@@ -79,6 +79,15 @@ fn compare_sets<T: Ord + Copy>(
     })
 }
 
+/// Signed recovery approvals are valid from issuance until (excluding) expiry.
+pub fn require_current_approval(issued_at: u64, expires_at: u64, now: u64) -> Result<(), Denied> {
+    const MAX_WINDOW_SECONDS: u64 = 86_400;
+    if !(issued_at..expires_at).contains(&now) || expires_at - issued_at > MAX_WINDOW_SECONDS {
+        return Err(Denied);
+    }
+    Ok(())
+}
+
 /// Compare an authenticated complete approval to the restored assignment snapshot.
 pub fn compare_roles(
     approved: &ScopedRoles,
@@ -88,12 +97,8 @@ pub fn compare_roles(
     now: u64,
 ) -> Result<RoleComparison, Denied> {
     const MAX_ROLES: usize = 128;
-    const MAX_WINDOW_SECONDS: u64 = 86_400;
-    if approved.principal != restored.principal
-        || approved.application != restored.application
-        || !(issued_at..expires_at).contains(&now)
-        || expires_at - issued_at > MAX_WINDOW_SECONDS
-    {
+    require_current_approval(issued_at, expires_at, now)?;
+    if approved.principal != restored.principal || approved.application != restored.application {
         return Err(Denied);
     }
     compare_sets(&approved.roles, &restored.roles, MAX_ROLES)

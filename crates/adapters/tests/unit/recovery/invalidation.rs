@@ -1,0 +1,155 @@
+use super::*;
+use crate::recovery::{REQUEST_DENIED, invalidation::verify_at};
+use ring::digest::{SHA256, digest};
+use std::time::UNIX_EPOCH;
+
+const ACTION: &str = "darkhorse.recovery.invalidate-tokens.v1";
+const COMPLETION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn approval() -> Value {
+    let now = UNIX_EPOCH.elapsed().unwrap().as_secs();
+    json!({
+        "action": ACTION, "deployment": DEPLOYMENT, "issuer": ISSUER,
+        "operation": OPERATION, "archive_sha256": ARCHIVE, "completion_sha256": COMPLETION,
+        "issued_at": now - 1, "expires_at": now + 3600,
+    })
+}
+
+fn envelope(text: &str, key: &Ed25519KeyPair) -> Value {
+    json!({
+        "approval": text, "signature": STANDARD.encode(key.sign(text.as_bytes()).as_ref())
+    })
+}
+
+fn check(f: &Fixture, wire: &Value) -> Result<Value, &'static str> {
+    verify_at(&f.control, ISSUER, wire.to_string().as_bytes())
+}
+
+#[test]
+fn verification_confirms_exact_approval_bytes_without_consuming_or_releasing_the_fence() {
+    let f = Fixture::new();
+    let approval = approval();
+    let text = format!("{approval}\n");
+    let mut wire = envelope(&text, &f.key);
+    assert_eq!(check(&f, &wire), Err(REQUEST_DENIED));
+    assert!(f.serving().unwrap().is_some());
+    let admission = f.envelope(&request().to_string());
+    f.begin(&admission).unwrap();
+    let lock = File::open(&f.control).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(check(&f, &wire), Err(REQUEST_DENIED));
+    drop(lock);
+    let receipt = f
+        .control
+        .join(format!("quarantine-{OPERATION}-{ARCHIVE}-{FINGERPRINT}"));
+    let original = fs::metadata(&receipt).unwrap().ino();
+    let expected = json!({
+        "verified": true, "deployment": DEPLOYMENT, "issuer": ISSUER,
+        "operation": OPERATION, "archive_sha256": ARCHIVE, "completion_sha256": COMPLETION,
+        "issued_at": approval["issued_at"], "expires_at": approval["expires_at"],
+        "approval_sha256": crate::session_secret::hex(digest(&SHA256,text.as_bytes()).as_ref()),
+    });
+    assert_eq!(check(&f, &wire).unwrap(), expected);
+    assert_eq!(check(&f, &wire).unwrap(), expected);
+    wire["approval"] = json!(text.trim_end());
+    assert_eq!(check(&f, &wire), Err(REQUEST_DENIED));
+    assert_eq!(fs::metadata(receipt).unwrap().ino(), original);
+    f.verify(&admission).unwrap();
+    assert!(f.serving().is_err());
+}
+
+#[test]
+fn only_a_current_approval_for_the_pinned_administrator_and_quarantine_can_verify() {
+    let f = Fixture::new();
+    f.begin(&f.envelope(&request().to_string())).unwrap();
+    let original = approval();
+    let now = UNIX_EPOCH.elapsed().unwrap().as_secs();
+    for (field, value) in [
+        ("action", json!("darkhorse.recovery.begin.v1")),
+        ("action", json!("darkhorse.recovery.review-roles.v2")),
+        ("action", json!("darkhorse.recovery.release.v1")),
+        ("deployment", json!(OPERATION)),
+        ("issuer", json!("https://other.example")),
+        ("operation", json!(DEPLOYMENT)),
+        ("archive_sha256", json!(COMPLETION)),
+        ("completion_sha256", json!(COMPLETION.to_uppercase())),
+        ("completion_sha256", json!("0".repeat(63))),
+        ("completion_sha256", json!("g".repeat(64))),
+        ("issued_at", json!(now + 600)),
+        ("expires_at", json!(now)),
+        ("expires_at", json!(now + 86_401)),
+        ("issued_at", json!(now.to_string())),
+        ("expires_at", json!(-1)),
+        ("extra", json!(null)),
+    ] {
+        let mut changed = original.clone();
+        changed[field] = value;
+        assert_eq!(
+            check(&f, &envelope(&changed.to_string(), &f.key)),
+            Err(REQUEST_DENIED),
+            "{field}"
+        );
+    }
+    let other = Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap();
+    let resigned = envelope(&original.to_string(), &other);
+    assert_eq!(check(&f, &resigned), Err(REQUEST_DENIED));
+    control_file(f.control.join("administrator"), other.public_key().as_ref());
+    assert_eq!(check(&f, &resigned), Err(REQUEST_DENIED));
+}
+
+#[test]
+fn both_invalidation_envelope_and_signed_text_require_one_strict_bounded_object() {
+    let f = Fixture::new();
+    f.begin(&f.envelope(&request().to_string())).unwrap();
+    let mut original = approval();
+    let text = original.to_string();
+    let positional = json!([
+        ACTION,
+        DEPLOYMENT,
+        ISSUER,
+        OPERATION,
+        ARCHIVE,
+        COMPLETION,
+        original["issued_at"],
+        original["expires_at"]
+    ]);
+    original
+        .as_object_mut()
+        .unwrap()
+        .remove("completion_sha256");
+    for malformed in [
+        positional.to_string(),
+        original.to_string(),
+        text.replacen('{', &format!("{{\"action\":\"{ACTION}\","), 1),
+        format!("{text} null"),
+    ] {
+        assert_eq!(
+            check(&f, &envelope(&malformed, &f.key)),
+            Err(REQUEST_DENIED)
+        );
+    }
+    let wire = envelope(&text, &f.key);
+    for malformed in [
+        json!([text, wire["signature"]]),
+        json!({"approval": text}),
+        json!({"approval": approval(), "signature": wire["signature"]}),
+        json!({"approval": text, "signature": "!"}),
+        json!({"approval": text, "signature": wire["signature"], "extra": true}),
+    ] {
+        assert_eq!(check(&f, &malformed), Err(REQUEST_DENIED));
+    }
+    let encoded = wire.to_string();
+    let mut limit = encoded.clone();
+    limit.push_str(&" ".repeat(16 * 1024 - limit.len()));
+    assert!(verify_at(&f.control, ISSUER, limit.as_bytes()).is_ok());
+    for malformed in [
+        encoded.replacen('{', "{\"signature\":\"\",", 1),
+        format!("{encoded} null"),
+        format!("{limit} "),
+    ] {
+        assert_eq!(
+            verify_at(&f.control, ISSUER, malformed.as_bytes()),
+            Err(REQUEST_DENIED)
+        );
+    }
+}

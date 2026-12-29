@@ -2,12 +2,15 @@ use super::bounded;
 use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use darkhorse_application::recovery::Denied;
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeOwned, MapAccess, Visitor, value::MapAccessDeserializer},
+};
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::{fmt, io::Read, marker::PhantomData};
 use uuid::{Uuid, Variant, Version};
 
-const MAX_ENVELOPE: u64 = 16 * 1024;
+pub(super) const MAX_ENVELOPE: u64 = 16 * 1024;
 pub(super) const MAX_ISSUER: usize = 2048;
 
 #[derive(Deserialize)]
@@ -28,6 +31,33 @@ struct Request {
     archive_sha256: String,
 }
 
+// Serde structs also accept positional arrays by default. Require named fields
+// at each object boundary while preserving duplicate-field detection.
+pub(super) fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    struct Object<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("an object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<T, M::Error> {
+            T::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(Object(PhantomData))
+}
+
+pub(super) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Denied> {
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let result = object(&mut decoder).map_err(|_| Denied)?;
+    decoder.end().map_err(|_| Denied)?;
+    Ok(result)
+}
+
 pub(super) fn canonical_uuid(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|id| {
         id.get_version() == Some(Version::Random)
@@ -45,7 +75,7 @@ pub(super) fn canonical_origin(value: &str) -> bool {
         })
 }
 
-fn canonical_digest(value: &str) -> bool {
+pub(super) fn canonical_digest(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
