@@ -171,6 +171,16 @@ completion and approval digests, number of keys revoked and database time.
 It stores no key or user identifiers. These receipts have no automatic
 deletion policy.
 
+[Client secret retirement](compose.md#invalidate-restored-client-secrets)
+and [resource introspection secret retirement](compose.md#invalidate-restored-resource-introspection-secrets)
+each require a separate signed approval. They retain the original secret
+rows, verifiers, creation and expiry times, registrations and audit history.
+Migration [0047](../crates/adapters/migrations/0047_recovery_secret_audit.sql)
+retains one aggregate receipt per nonempty batch with the operation UUID,
+completion and approval digests, retirement counts and database time. Only
+the approved type has a positive count. Receipts contain no secret values,
+verifiers or registration identifiers and have no automatic deletion policy.
+
 Keep service quarantined until an independently trusted recovery administrator
 has reconciled current authority and invalidated restored credentials. The
 reopening design requires credential replacement and fresh authentication.

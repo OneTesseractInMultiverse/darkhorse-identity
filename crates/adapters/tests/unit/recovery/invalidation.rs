@@ -1,5 +1,6 @@
 use super::*;
 use crate::recovery::{
+    InvalidationScope,
     InvalidationScope::{SessionsAndCodes, Tokens},
     REQUEST_DENIED,
     invalidation::verify_at,
@@ -10,6 +11,9 @@ use std::time::UNIX_EPOCH;
 const ACTION: &str = "darkhorse.recovery.invalidate-tokens.v1";
 const SESSION_ACTION: &str = "darkhorse.recovery.invalidate-sessions-codes.v1";
 const PERSONAL_KEY_ACTION: &str = "darkhorse.recovery.invalidate-personal-keys.v1";
+const CLIENT_SECRET_ACTION: &str = "darkhorse.recovery.invalidate-client-secrets.v1";
+const RESOURCE_SECRET_ACTION: &str =
+    "darkhorse.recovery.invalidate-resource-introspection-secrets.v1";
 const COMPLETION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn approval() -> Value {
@@ -78,53 +82,89 @@ fn session_invalidation_requires_a_separate_signature_for_the_same_restore() {
     assert!(f.serving().is_err());
 }
 
-#[test]
-fn personal_key_invalidation_requires_its_own_current_approval_for_the_same_restore() {
+fn verification_scope(command: &str) -> InvalidationScope {
     use crate::operator::{
         cli::{Plan, invocation},
         command::Command,
     };
 
-    let Plan::Run(verification) = invocation(&[
-        "operator".into(),
-        "recovery".into(),
-        "verify-personal-key-invalidation".into(),
-    ])
-    .unwrap() else {
+    let Plan::Run(verification) =
+        invocation(&["operator".into(), "recovery".into(), command.into()])
+            .unwrap_or_else(|_| panic!("expected recovery command {command}"))
+    else {
         panic!("expected an executable command");
     };
-    let Command::RecoveryVerifyInvalidation(keys) = verification.command else {
+    let Command::RecoveryVerifyInvalidation(scope) = verification.command else {
         panic!("expected an invalidation verifier");
     };
+    scope
+}
+
+#[test]
+fn personal_key_invalidation_requires_its_own_current_approval_for_the_same_restore() {
+    check_scoped_approval("verify-personal-key-invalidation", PERSONAL_KEY_ACTION);
+}
+
+#[test]
+fn client_secret_invalidation_requires_its_own_current_approval_for_the_same_restore() {
+    check_scoped_approval("verify-client-secret-invalidation", CLIENT_SECRET_ACTION);
+}
+
+#[test]
+fn resource_secret_invalidation_requires_its_own_current_approval_for_the_same_restore() {
+    check_scoped_approval(
+        "verify-resource-secret-invalidation",
+        RESOURCE_SECRET_ACTION,
+    );
+}
+
+fn check_scoped_approval(command: &str, action: &str) {
+    let scope = verification_scope(command);
     let f = Fixture::new();
-    let check_keys =
-        |wire: &Value| verify_at(&f.control, ISSUER, keys, wire.to_string().as_bytes());
+    let verify = |wire: &Value| verify_at(&f.control, ISSUER, scope, wire.to_string().as_bytes());
     let mut signed = approval();
-    signed["action"] = json!(PERSONAL_KEY_ACTION);
+    signed["action"] = json!(action);
     let text = format!("{signed}\n");
     let wire = envelope(&text, &f.key);
-    assert_eq!(check_keys(&wire), Err(REQUEST_DENIED));
+    assert_eq!(verify(&wire), Err(REQUEST_DENIED));
     let admission = f.envelope(&request().to_string());
     f.begin(&admission).unwrap();
-    assert_eq!(check_keys(&wire).unwrap(), expected_record(&signed, &text));
+    assert_eq!(verify(&wire).unwrap(), expected_record(&signed, &text));
 
-    for (scope, action) in [(Tokens, ACTION), (SessionsAndCodes, SESSION_ACTION)] {
+    for (other_command, other_action) in [
+        ("verify-invalidation", ACTION),
+        ("verify-session-invalidation", SESSION_ACTION),
+        ("verify-personal-key-invalidation", PERSONAL_KEY_ACTION),
+        ("verify-client-secret-invalidation", CLIENT_SECRET_ACTION),
+        (
+            "verify-resource-secret-invalidation",
+            RESOURCE_SECRET_ACTION,
+        ),
+    ] {
+        if other_command == command {
+            continue;
+        }
+        let other_scope = verification_scope(other_command);
         let mut other = signed.clone();
-        other["action"] = json!(action);
+        other["action"] = json!(other_action);
         let proof = envelope(&format!("{other}\n"), &f.key);
-        assert_eq!(check_keys(&proof), Err(REQUEST_DENIED));
+        assert_eq!(verify(&proof), Err(REQUEST_DENIED), "{other_action}");
         assert_eq!(
-            verify_at(&f.control, ISSUER, scope, wire.to_string().as_bytes()),
-            Err(REQUEST_DENIED)
+            verify_at(&f.control, ISSUER, other_scope, wire.to_string().as_bytes()),
+            Err(REQUEST_DENIED),
+            "{other_command}"
         );
         let mut forged = wire.clone();
         forged["signature"] = proof["signature"].clone();
-        assert_eq!(check_keys(&forged), Err(REQUEST_DENIED));
+        assert_eq!(verify(&forged), Err(REQUEST_DENIED));
     }
     let now = UNIX_EPOCH.elapsed().unwrap().as_secs();
     for (field, value) in [
+        ("deployment", json!(OPERATION)),
+        ("issuer", json!("https://other.example")),
         ("operation", json!(DEPLOYMENT)),
         ("archive_sha256", json!(COMPLETION)),
+        ("completion_sha256", json!(COMPLETION.to_uppercase())),
         ("issued_at", json!(now + 600)),
         ("expires_at", json!(now)),
         ("expires_at", json!(now + 86_401)),
@@ -132,7 +172,7 @@ fn personal_key_invalidation_requires_its_own_current_approval_for_the_same_rest
         let mut changed = signed.clone();
         changed[field] = value;
         assert_eq!(
-            check_keys(&envelope(&changed.to_string(), &f.key)),
+            verify(&envelope(&changed.to_string(), &f.key)),
             Err(REQUEST_DENIED),
             "{field}"
         );

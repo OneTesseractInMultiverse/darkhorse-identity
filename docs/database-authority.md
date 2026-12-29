@@ -152,6 +152,10 @@ Migration [0045](../crates/adapters/migrations/0045_recovery_invalidation_audit.
 adds `recovery_invalidation_audit` for [session and code invalidation](compose.md#invalidate-restored-browser-sessions-and-authorization-codes).
 Migration [0046](../crates/adapters/migrations/0046_recovery_personal_key_audit.sql)
 adds `recovery_personal_key_audit` for [personal API key invalidation](compose.md#invalidate-restored-personal-api-keys).
+Migration [0047](../crates/adapters/migrations/0047_recovery_secret_audit.sql)
+adds `recovery_secret_audit` for [client secrets](compose.md#invalidate-restored-client-secrets)
+and [resource introspection secrets](compose.md#invalidate-restored-resource-introspection-secrets).
+Each row records 1–100 retirements of one type and zero of the other.
 Neither `darkhorse_runtime` nor `darkhorse_operator` receives access to these
 tables or their identity sequences. During each action the operation-specific
 login assumes the restored object-owner role in the quarantine database.

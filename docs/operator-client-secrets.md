@@ -12,6 +12,12 @@ Client creation with explicit one-time stdout delivery is documented in the
 delivery and full response-loss recovery remain separate work. The existing
 [HTTP registration API](registration.md) retains its documented operations.
 
+[Quarantined Compose recovery](compose.md#invalidate-restored-client-secrets)
+uses a separate signed approval to retire all restored client secrets in
+batches. It preserves client revisions and prior operator audit records,
+advances the shared policy revision once per retirement and records one
+aggregate receipt per nonempty batch. It issues no replacements.
+
 ## Inspect lifecycle metadata
 
 ```sh

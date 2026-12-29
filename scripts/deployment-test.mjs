@@ -31,6 +31,7 @@ import {
 import { requireQuarantine } from "./lib/restore-quarantine-fixture.mjs";
 import { seedRecoveryRoles } from "./lib/recovery-test-roles.mjs";
 import { recoveryPersonalKeyFixture } from "./lib/recovery-test-personal-keys.mjs";
+import { seedRecoverySecrets } from "./lib/recovery-test-secrets.mjs";
 import { recoverySessionCodeFixture } from "./lib/recovery-test-sessions-codes.mjs";
 import { recoveryTokenFixture } from "./lib/recovery-test-tokens.mjs";
 import {
@@ -871,6 +872,7 @@ async function archive(recovery) {
   await sql(recoveryTokenFixture);
   await sql(recoverySessionCodeFixture);
   await sql(recoveryPersonalKeyFixture);
+  await seedRecoverySecrets(query);
   await sql(restoreProbe);
   const roles = await seedRecoveryRoles(query);
   const logoutBefore = await readLogoutSnapshot(compose, stack, "darkhorse");
@@ -912,6 +914,10 @@ async function archive(recovery) {
     "token_audit",
     "recovery_invalidation_audit",
     "recovery_personal_key_audit",
+    "recovery_secret_audit",
+    "oauth_client_secrets",
+    "resource_introspection_secrets",
+    "resource_registration_audit",
     "personal_keys",
     "personal_key_verifiers",
     "personal_key_grants",
@@ -944,7 +950,7 @@ async function archive(recovery) {
   await admission.roleReview.checkAfterInvalidation(database);
   await checkReplacedRestore(stack, admission, database, query);
   console.log(
-    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import, rejection of an oversized role snapshot, restored lifecycle/audit/logout history, sealed restore inspection, read-only role review, separately approved token, session/code and personal key invalidations with rollback and retry, and same-name replacement rejection passed.",
+    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import, rejection of an oversized role snapshot, restored lifecycle/audit/logout history, sealed restore inspection, read-only role review, separately approved token, session/code, personal key, client secret and resource introspection secret invalidations with rollback and retry, and same-name replacement rejection passed.",
   );
 }
 

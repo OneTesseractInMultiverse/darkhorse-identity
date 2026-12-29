@@ -343,7 +343,8 @@ and primary-key layout, including the logout tables through migration 0044.
 The inventory excludes audit tables. Successful capture alone cannot establish
 that an archive includes the audit tables required for
 [session and code invalidation](#invalidate-restored-browser-sessions-and-authorization-codes)
-(`0045`) or [personal API key invalidation](#invalidate-restored-personal-api-keys) (`0046`).
+(`0045`), [personal API key invalidation](#invalidate-restored-personal-api-keys)
+(`0046`) or [client and resource secret retirement](#retire-restored-secrets-in-quarantine) (`0047`).
 An older or incompatible archive can finish importing and still fail capture.
 A failure leaves the target quarantined without a completion record. Retain
 the target and the original proof for investigation. Existing version 1–3
@@ -446,10 +447,12 @@ and leaves the API and delivery workers offline.
 
 ### Invalidate restored access tokens and refresh families
 
-Run the token, [session and code](#invalidate-restored-browser-sessions-and-authorization-codes)
-and [personal API key](#invalidate-restored-personal-api-keys) actions one at
-a time in any order. Each requires its own signed approval and records its
-own progress.
+Run the five invalidation actions one at a time in any order. Tokens,
+[sessions and codes](#invalidate-restored-browser-sessions-and-authorization-codes),
+[personal API keys](#invalidate-restored-personal-api-keys),
+[client secrets](#invalidate-restored-client-secrets) and
+[resource introspection secrets](#invalidate-restored-resource-introspection-secrets)
+each require their own signed approval and record their own progress.
 
 Keep the API and workers stopped. This operation irreversibly revokes every
 unrevoked opaque access token and refresh family in the **quarantine database**,
@@ -603,7 +606,7 @@ reporting a result.
 Check the JSON result's `action`, `operation` and `completion_sha256` against
 the signed approval. If `status` is `pending`, repeat the same command with a
 current approval. If `status` is `complete`, retain the receipt for these two
-classes. The token and personal key actions have separate receipts.
+classes. Each other action has its own receipt.
 Preserve the private stack journal
 `session-code-invalidation-<operation>-<completion_sha256>`, its
 `sessions-started-<approval_sha256>` directory and the nested
@@ -701,15 +704,128 @@ keys. An empty batch adds no audit row and leaves the policy revision unchanged.
 An interrupted writer requires the expected grants, a pending journal and
 valid proof. Keep service closed if the seal or journal cannot be verified.
 
+### Retire restored secrets in quarantine
+
+Keep the API and delivery workers offline. Client secrets and resource
+introspection secrets require **separate signed approvals**. Each action
+irreversibly retires every remaining secret of its type in the quarantine
+database, including current, overlapping and expired secrets, even for
+inactive accounts, applications or registrations. Both actions preserve the
+source database and archive. Neither action issues replacements.
+
+Use a fresh managed restore of a trusted, matching Percona PostgreSQL 18
+archive with [migration 0047](../crates/adapters/migrations/0047_recovery_secret_audit.sql).
+Restore creates two private stack journals before publishing the completion
+record. If a journal or the audit table is missing, retain the target and
+evidence for review. Never create markers by hand or patch a sealed restore.
+
+1. Run [inventory inspection](#inspect-the-recovery-inventory). Match the
+   operation and archive digest against the signed quarantine request. Keep
+   the completion digest independently. The inventory and any role snapshot
+   continue to describe the original import.
+2. For each action, have the enrolled recovery administrator prepare a new
+   UTF-8 JSON object with exactly the fields below. Use the action string
+   from the corresponding command section. An approval for one type cannot
+   authorize the other.
+3. Sign each file's exact bytes offline with the enrolled Ed25519 private
+   key. Transfer each file and its raw 64-byte detached signature over the
+   trusted recovery channel.
+
+| Field                                                 | Value                                                                                                                                       |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `action`                                              | The exact identifier for [clients](#invalidate-restored-client-secrets) or [resources](#invalidate-restored-resource-introspection-secrets) |
+| `deployment`, `issuer`, `operation`, `archive_sha256` | Values from the original verified request                                                                                                   |
+| `completion_sha256`                                   | Digest from inventory inspection, in 64 lowercase hex characters                                                                            |
+| `issued_at`, `expires_at`                             | Integer Unix seconds. The window includes issuance, excludes expiry and lasts at most 24 hours.                                             |
+
+#### Invalidate restored client secrets
+
+Use `darkhorse.recovery.invalidate-client-secrets.v1` as the signed
+`action` in the [approval](#retire-restored-secrets-in-quarantine).
+Run one batch with the original quarantine proof and the client approval.
+
+```sh
+make --silent stack-recovery-invalidate-client-secrets STACK=trial \
+  RECOVERY_REQUEST=/trusted/recovery/request.json \
+  RECOVERY_SIGNATURE=/trusted/recovery/request.sig \
+  RECOVERY_INVALIDATION_APPROVAL=/trusted/recovery/clients.json \
+  RECOVERY_INVALIDATION_SIGNATURE=/trusted/recovery/clients.sig
+```
+
+Each batch sets `retired` on up to 100 rows in `oauth_client_secrets`.
+The existing row trigger advances the shared policy revision once per
+secret retired. Client registrations and their revisions stay unchanged.
+Preserve the stack journal `client-secret-invalidation-<operation>-<completion_sha256>`,
+its `clients-started-<approval_sha256>` directory and the nested
+`clients-complete-<approval_sha256>` directory once present.
+
+#### Invalidate restored resource introspection secrets
+
+Use `darkhorse.recovery.invalidate-resource-introspection-secrets.v1` as
+the signed `action` in the [approval](#retire-restored-secrets-in-quarantine).
+Run one batch with the original quarantine proof and the resource approval.
+
+```sh
+make --silent stack-recovery-invalidate-resource-introspection-secrets STACK=trial \
+  RECOVERY_REQUEST=/trusted/recovery/request.json \
+  RECOVERY_SIGNATURE=/trusted/recovery/request.sig \
+  RECOVERY_INVALIDATION_APPROVAL=/trusted/recovery/resources.json \
+  RECOVERY_INVALIDATION_SIGNATURE=/trusted/recovery/resources.sig
+```
+
+Each batch sets `retired` on up to 100 rows in `resource_introspection_secrets`.
+The existing statement trigger advances the shared policy revision once per
+nonempty batch. Resource registrations and their revisions stay unchanged.
+Preserve the stack journal `resource-secret-invalidation-<operation>-<completion_sha256>`,
+its `resources-started-<approval_sha256>` directory and the nested
+`resources-complete-<approval_sha256>` directory once present.
+
+#### Check a secret retirement batch
+
+Both commands use the stack lock, temporary restricted login and database
+clock checks described for [token invalidation](#invalidate-restored-access-tokens-and-refresh-families).
+The security-state lock covers selection, retirement and audit. Checking
+the restored data can require scanning more than 100 rows. Existing triggers
+reject a transition if the recorded overlap expires more than five minutes
+after the current database time. Investigate the archive and clock offline
+if this happens. Keep the original expiry times and triggers intact.
+
+Each nonempty transaction must append and verify one `recovery_secret_audit`
+row with the operation UUID, completion and approval digests, counts for
+both secret types and database time. The other type's count must be zero.
+An audit failure rolls back the retirements and policy revision changes.
+Both actions preserve verifiers, timestamps, prior audits, grants, tokens,
+sessions, personal keys and delivery queues.
+
+After verifying the database seal, the launcher returns a JSON report.
+Match `action`, `operation` and `completion_sha256` against the approval.
+If `status` is `pending`, repeat that command with a current approval. If
+`status` is `complete`, retain the receipt for that secret type only. A renewed
+approval for the same action and restore can give the start and completion
+markers different approval digests.
+
+After interruption or a lost reply, check the stack lock, processes and
+database sessions before retrying. The lock labels are `invalidate-client-secrets`
+and `invalidate-resource-secrets`. A batch may have committed. Retry the same
+action with current proof. Retries skip retired rows. With no rows left, the
+command skips the update, leaves the policy revision unchanged and writes no
+audit row.
+
+The two actions share a temporary database login. If both journals are
+pending, either action with its own valid approval can close an interrupted
+login with the expected grants. The launcher verifies closure before it opens
+a fresh login and processes only the approved secret type. The other journal
+remains pending. Keep service offline if the seal or journal is uncertain.
+
 ### Returning to service
 
-**Restored databases must remain quarantined even after all three invalidation actions complete.** A backup can predate a disabled account, a revoked client secret or a removed role. Restoring intact rows alone cannot establish who should have access today. Keep the original backup and its audit history intact.
+**Restored databases must remain quarantined even after all five invalidation actions complete.** A backup can predate a disabled account, a revoked client secret or a removed role. Restoring intact rows alone cannot establish who should have access today. Keep the original backup and its audit history intact.
 
 Darkhorse’s recovery design requires forced reauthentication and credential replacement. Reopening a deployment will require the following steps.
 
 1. Use the enrolled independent recovery authority to enter quarantine before importing the archive. Keep the API, operator workflows and outbound notification workers offline during reconciliation.
 2. Reconcile account status, administrator eligibility, application and resource ownership, grants, callback URLs and logout destinations against independent current records. Keep unverified accounts and integrations disabled.
-3. Complete all three invalidation actions. Separately invalidate restored authorization requests, password verifiers, client and resource secrets, and outstanding invitations or recovery links. Re-enroll verified users and integrations with fresh credentials. Coordinate session invalidation with relying parties that maintain their own cookies.
+3. Complete all five invalidation actions. Separately invalidate restored authorization requests, password verifiers and outstanding invitations or recovery links. Re-enroll verified users and integrations with fresh credentials. Coordinate session invalidation with relying parties that maintain their own cookies.
 4. Reconcile signing keys and their publication windows, rotate affected deployment credentials, and re-establish the limiter with its full recovery wait. Verify external objects and review queued notifications against current destinations before enabling delivery.
 5. Prove that a crash or retry at each stage leaves service closed, that pre-recovery credentials are denied, and that newly approved credentials receive only reconciled access. Record the recovery decision and its evidence outside the restored snapshot.
 

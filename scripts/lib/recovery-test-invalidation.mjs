@@ -7,6 +7,7 @@ import { compose } from "./deployment-operations.mjs";
 import { readLogoutSnapshot } from "./logout-restore-fixture.mjs";
 import { assertLogoutRestore } from "./logout-restore-snapshot.mjs";
 import { qualifyPersonalKeys } from "./recovery-test-personal-keys.mjs";
+import { qualifySecrets } from "./recovery-test-secrets.mjs";
 import { qualifySessionCodes } from "./recovery-test-sessions-codes.mjs";
 import { qualifyTokens } from "./recovery-test-tokens.mjs";
 import { checkQuarantinedStarts } from "./recovery-test-serving.mjs";
@@ -27,7 +28,7 @@ function loseReply(command, args, options) {
 
 // On the disposable stack, forward every real Docker invocation. Discard
 // only the restricted writer's final reply, before the host can finish its
-// journal. The next process has to execute the zero-key SQL branch.
+// journal. The next process has to execute the empty-batch SQL branch.
 async function loseDatabaseReply(directory, database, invalidate) {
   requireQuarantine(database);
   await using bin = await mkdtempDisposable(join(directory, "lost-reply-"));
@@ -170,7 +171,7 @@ function actionChecks(command, commands, context) {
       if (other === command) continue;
       await other.approve({ action: other.action, ...binding });
       await other.assertDenied(
-        `${other.action} cannot adopt an interrupted ${action} writer`,
+        `${other.action} has no pending journal for the interrupted ${action} writer`,
       );
     }
     await approve(approval, wrongSigner);
@@ -192,6 +193,7 @@ function actionChecks(command, commands, context) {
   return {
     checkApprovals: () =>
       checkApprovals(command, commands, approval, wrongSigner),
+    paths: command.paths,
     assertDenied,
     advance,
     interruptAndLoseReply,
@@ -225,7 +227,7 @@ export function prepareRecoveryInvalidation(
   request,
   { inventory, checkReceipt, inspectTarget },
 ) {
-  const commands = [
+  const initial = [
     invalidationCommand(fixture, inspectTarget, "tokens", qualifyTokens),
     invalidationCommand(
       fixture,
@@ -240,6 +242,13 @@ export function prepareRecoveryInvalidation(
       qualifyPersonalKeys,
     ),
   ];
+  const clients = invalidationCommand(fixture, inspectTarget, "client-secrets");
+  const resources = invalidationCommand(
+    fixture,
+    inspectTarget,
+    "resource-introspection-secrets",
+  );
+  const commands = [...initial, clients, resources];
   async function qualify(database, query, logoutBefore) {
     const { deployment, issuer, operation, archive_sha256 } = request;
     assert.match(stack.settings.name, /^verify-[0-9a-f]{12}$/);
@@ -278,24 +287,38 @@ export function prepareRecoveryInvalidation(
       );
     }
 
-    for (const command of commands) {
+    const checks = (command) =>
+      actionChecks(command, commands, {
+        binding,
+        wrongSigner: fixture.other,
+        directory: fixture.directory,
+        stack,
+        database,
+        query,
+        inventory,
+      });
+    for (const command of initial) {
       await command.rehearse({
         database,
         query,
         checkSealed,
-        ...actionChecks(command, commands, {
-          binding,
-          wrongSigner: fixture.other,
-          directory: fixture.directory,
-          stack,
-          database,
-          query,
-          inventory,
-        }),
+        ...checks(command),
       });
       await assertQuarantineConnectionsDenied(compose, stack, database);
       await checkQuarantinedStarts(stack);
     }
+    const revoked = logoutBefore.credentials.filter(
+      (row) => row.kind === "personal_key" && row.revoked === "false",
+    ).length;
+    await qualifySecrets({
+      database,
+      query,
+      checkSealed: () => checkSealed(revoked),
+      clients: checks(clients),
+      resources: checks(resources),
+    });
+    await assertQuarantineConnectionsDenied(compose, stack, database);
+    await checkQuarantinedStarts(stack);
     assertLogoutRestore(
       logoutBefore,
       await readLogoutSnapshot(compose, stack, "darkhorse"),

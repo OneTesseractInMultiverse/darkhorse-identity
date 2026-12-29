@@ -66,7 +66,7 @@ const catalog = invalidationCatalog({
     "relying_party_session_id",
   ],
   identities: ["token_audit"],
-  partialIndex: "access_tokens_legacy_expiry",
+  partialIndexes: ["access_tokens_legacy_expiry"],
   triggers: `  ('refresh_families', 'refresh_family_transition', 19, 'public.refresh_family_transition()', '2297b8abeeecf0d60e744a2f0101416e91cfa8f4d31dab9659ee4a90773b5b6c'),
   ('refresh_families', 'refresh_family_binding', 7, 'public.refresh_family_binding()', '58bb8881c26f8d5520d5315400514ec34e748c8267fd396a7fe36525a52f9804'),
   ('refresh_families', 'refresh_family_retention', 11, 'public.refresh_family_retention()', '1c0292ad044acd7a8e2b0ea9d8c5fbda86826b455eae8173b9d3316e8a24ef56'),

@@ -141,7 +141,7 @@ GRANT CONNECT ON DATABASE darkhorse_authority TO darkhorse_runtime,darkhorse_own
     ).stdout,
   ).data;
   assert.equal(absent.recorded_outcome, "absent");
-  assert.equal(inspected.steps.length, 46);
+  assert.equal(inspected.steps.length, 47);
   assert.ok(
     inspected.steps.every(
       (v) => v.completed_ms !== null && !v.already_applied && v.current_matches,
@@ -209,6 +209,10 @@ GRANT SELECT ON darkhorse_migration_v1.intents TO PUBLIC,darkhorse_runtime,darkh
 GRANT SELECT ON recovery_personal_key_audit TO PUBLIC;
 GRANT UPDATE(personal_keys) ON recovery_personal_key_audit TO darkhorse_runtime;
 GRANT ALL ON SEQUENCE recovery_personal_key_audit_id_seq TO darkhorse_operator;
+GRANT SELECT ON recovery_secret_audit TO PUBLIC;
+GRANT UPDATE(client_secrets) ON recovery_secret_audit TO darkhorse_runtime;
+GRANT INSERT(resource_secrets) ON recovery_secret_audit TO darkhorse_operator;
+GRANT ALL ON SEQUENCE recovery_secret_audit_id_seq TO darkhorse_operator;
 `,
   );
   // Remove old, PUBLIC, column and accidental privileges without automatically
@@ -223,7 +227,8 @@ GRANT ALL ON SEQUENCE recovery_personal_key_audit_id_seq TO darkhorse_operator;
           has_table_privilege(name,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
           OR has_any_column_privilege(name,'SELECT,INSERT,UPDATE,REFERENCES')
           OR has_sequence_privilege(name || '_id_seq','USAGE,SELECT,UPDATE'))
-        FROM (VALUES ('recovery_invalidation_audit'), ('recovery_personal_key_audit')) AS audits(name)`,
+        FROM (VALUES ('recovery_invalidation_audit'), ('recovery_personal_key_audit'),
+          ('recovery_secret_audit')) AS audits(name)`,
       );
       assert.equal(access.stdout.trim(), "f");
       assert.notEqual(
@@ -391,7 +396,7 @@ async function verifyRecoveryAudit(sql) {
     `
 BEGIN;
 DO $probe$
-DECLARE receipt bigint; invalid_count smallint;
+DECLARE receipt bigint; invalid_count smallint; clients smallint; resources smallint;
 BEGIN
   INSERT INTO recovery_invalidation_audit
     (operation, completion_sha256, approval_sha256, sessions, codes, occurred_ms)
@@ -431,6 +436,30 @@ BEGIN
       VALUES (gen_random_uuid(), sha256('completion'), sha256('approval'), invalid_count, 1);
       RAISE EXCEPTION 'invalid recovery personal key count %', invalid_count;
     EXCEPTION WHEN check_violation THEN NULL; END;
+  END LOOP;
+
+  FOR clients, resources IN VALUES (100, 0), (0, 100), (1, 0), (0, 1) LOOP
+    INSERT INTO recovery_secret_audit
+      (operation, completion_sha256, approval_sha256, client_secrets, resource_secrets, occurred_ms)
+    VALUES (gen_random_uuid(), sha256('completion'), sha256('approval'), clients, resources, 1)
+    RETURNING id INTO STRICT receipt;
+    BEGIN
+      UPDATE recovery_secret_audit SET occurred_ms = 2 WHERE id = receipt;
+      RAISE EXCEPTION 'editable recovery secret receipt';
+    EXCEPTION WHEN check_violation THEN NULL; END;
+    BEGIN
+      DELETE FROM recovery_secret_audit WHERE id = receipt;
+      RAISE EXCEPTION 'deletable recovery secret receipt';
+    EXCEPTION WHEN check_violation THEN NULL; END;
+  END LOOP;
+  FOR clients, resources IN VALUES (0, 0), (1, 1), (101, 0), (0, 101),
+    (-1, 0), (0, -1), (1, NULL), (NULL, 1) LOOP
+    BEGIN
+      INSERT INTO recovery_secret_audit
+        (operation, completion_sha256, approval_sha256, client_secrets, resource_secrets, occurred_ms)
+      VALUES (gen_random_uuid(), sha256('completion'), sha256('approval'), clients, resources, 1);
+      RAISE EXCEPTION 'invalid recovery secret counts %, %', clients, resources;
+    EXCEPTION WHEN check_violation OR not_null_violation THEN NULL; END;
   END LOOP;
 END $probe$;
 ROLLBACK;

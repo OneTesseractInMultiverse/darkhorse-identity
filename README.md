@@ -59,8 +59,10 @@ email changes, passkeys and delegated administration remain open.
 supports a signed quarantine request, isolated restore, inspection and a
 read-only comparison of one user's authority in one application. Separate signed
 approvals permit batch invalidation of [browser sessions and authorization codes](docs/compose.md#invalidate-restored-browser-sessions-and-authorization-codes),
-[access tokens and refresh families](docs/compose.md#invalidate-restored-access-tokens-and-refresh-families)
-and [personal API keys](docs/compose.md#invalidate-restored-personal-api-keys).
+[access tokens and refresh families](docs/compose.md#invalidate-restored-access-tokens-and-refresh-families),
+[personal API keys](docs/compose.md#invalidate-restored-personal-api-keys),
+[OAuth client secrets](docs/compose.md#invalidate-restored-client-secrets)
+and [resource introspection secrets](docs/compose.md#invalidate-restored-resource-introspection-secrets).
 Returning a restored database to service remains unsupported.
 
 ## Quick start

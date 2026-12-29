@@ -1,14 +1,27 @@
 const uuidV4 =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
+const secretAudit = {
+  table: "recovery_secret_audit",
+  counts: ["client_secrets", "resource_secrets"],
+};
+const audits = new Map([
+  [
+    "sessions-codes",
+    { table: "recovery_invalidation_audit", counts: ["sessions", "codes"] },
+  ],
+  [
+    "personal-keys",
+    { table: "recovery_personal_key_audit", counts: ["personal_keys"] },
+  ],
+  ["client-secrets", secretAudit],
+  ["resource-introspection-secrets", secretAudit],
+]);
+
 export function recoveryAuditSql(database, approval, scope) {
-  if (scope !== "sessions-codes" && scope !== "personal-keys")
-    throw new Error("Unknown recovery audit.");
-  const keys = scope === "personal-keys";
-  const table = keys
-    ? "recovery_personal_key_audit"
-    : "recovery_invalidation_audit";
-  const counts = keys ? ["personal_keys"] : ["sessions", "codes"];
+  const audit = audits.get(scope);
+  if (!audit) throw new Error("Unknown recovery audit.");
+  const { table, counts } = audit;
   const columns = [
     "operation",
     "completion_sha256",

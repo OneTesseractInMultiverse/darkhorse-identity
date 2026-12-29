@@ -90,6 +90,12 @@ pub(super) enum Recovery {
     /// Verify the signed approval without invalidating personal API keys.
     #[command(hide = true)]
     VerifyPersonalKeyInvalidation,
+    /// Verify the signed approval without invalidating client secrets.
+    #[command(hide = true)]
+    VerifyClientSecretInvalidation,
+    /// Verify the signed approval without invalidating resource introspection secrets.
+    #[command(hide = true)]
+    VerifyResourceSecretInvalidation,
 }
 
 #[derive(Args)]

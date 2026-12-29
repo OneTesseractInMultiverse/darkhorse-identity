@@ -558,6 +558,7 @@ Darkhorse login, which has a different reference.
 | Access-token revocation or refresh-family revocation                        | Only the selected credential/family is invalidated                          | None. The browser session remains live                                                                         |
 | Quarantined session and code invalidation                                   | Revoke restored browser sessions and consume restored authorization codes   | None. Existing logout work is preserved and delivery workers stay offline                                      |
 | Quarantined personal API key invalidation                                   | Revoke restored personal key credentials                                    | None. Only password credential revocation triggers credential logout                                           |
+| Quarantined client or resource secret retirement                            | Retire restored secrets of the independently approved type                  | None. Logout registrations and queued deliveries stay unchanged                                                |
 
 Password recovery/change, broader administrator session controls, and expiry
 notifications need separate trigger integration. [Personal API keys](personal-api-keys.md)
@@ -572,7 +573,7 @@ support is not advertised until that work is complete.
 
 ## Upgrade, rollback and verification
 
-Stop application writers, back up PostgreSQL, apply migrations through `0046`, and reapply
+Stop application writers, back up PostgreSQL, apply migrations through `0047`, and reapply
 `deploy/grant-runtime.sql` as the schema owner before starting this version. Migration `0042` adds
 logout history, intent, delivery and audit tables, a sequence and supporting indexes.
 Migration `0043` adds account intents, the session-epoch paging index and an optional
@@ -581,10 +582,11 @@ own ordering; destination configuration and pending work are preserved.
 Migration `0044` adds credential events, disposable credential queue roots, the
 credential/epoch cursor index and invoker-rights revocation triggers. It preserves
 existing sessions and registrations and does not reconstruct past revocations.
-Migrations `0045` and `0046` add separate audit tables for
-[session and code invalidation](compose.md#invalidate-restored-browser-sessions-and-authorization-codes)
-and [personal API key invalidation](compose.md#invalidate-restored-personal-api-keys).
-Both leave logout queues and delivery behavior unchanged.
+Migrations `0045` through `0047` add audit tables for
+[session and code invalidation](compose.md#invalidate-restored-browser-sessions-and-authorization-codes),
+[personal API key invalidation](compose.md#invalidate-restored-personal-api-keys)
+and [client and resource secret retirement](compose.md#retire-restored-secrets-in-quarantine).
+These migrations leave logout queues and delivery behavior unchanged.
 The runtime receives only the reviewed grants; destination history and audits are
 append-only. Existing registrations remain disabled until explicitly configured.
 Historical logouts are not backfilled. Migration `0016` remains the prerequisite

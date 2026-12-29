@@ -18,7 +18,7 @@ export function invalidationCatalog({
   writes,
   nullable,
   identities,
-  partialIndex,
+  partialIndexes = [],
   triggers,
   pinTriggerDefinitions = false,
   helpers,
@@ -101,7 +101,7 @@ AND NOT EXISTS (
   JOIN pg_catalog.pg_am am ON am.oid = k.relam
   WHERE NOT (i.indisvalid AND i.indisready AND i.indislive AND am.amname = 'btree')
     OR (c.oid IN (SELECT oid FROM writes) AND (i.indexprs IS NOT NULL OR
-        (i.indpred IS NOT NULL${partialIndex ? ` AND k.relname <> '${partialIndex}'` : ""})))
+        (i.indpred IS NOT NULL${partialIndexes.length ? ` AND k.relname NOT IN ('${partialIndexes.join("', '")}')` : ""})))
     OR EXISTS (
       SELECT FROM pg_catalog.pg_depend d
       WHERE d.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND d.objid = i.indexrelid

@@ -7,6 +7,8 @@ import {
 } from "./lib/deployment-recovery-restore.mjs";
 import {
   invalidateTokens,
+  invalidateClientSecrets,
+  invalidateResourceIntrospectionSecrets,
   invalidatePersonalKeys,
   invalidateSessionsAndCodes,
 } from "./lib/deployment-token-invalidation.mjs";
@@ -34,9 +36,20 @@ const recoveryReports = new Map([
   ["recovery-inventory", inspectRecoveryInventory],
   ["recovery-review-roles", reviewRestoredRoles],
   ["recovery-invalidate-tokens", invalidateTokens],
+  ["recovery-invalidate-client-secrets", invalidateClientSecrets],
+  [
+    "recovery-invalidate-resource-introspection-secrets",
+    invalidateResourceIntrospectionSecrets,
+  ],
   ["recovery-invalidate-personal-keys", invalidatePersonalKeys],
   ["recovery-invalidate-sessions-codes", invalidateSessionsAndCodes],
 ]);
+
+function recoveryLockName(mode) {
+  if (mode === "recovery-invalidate-resource-introspection-secrets")
+    return "invalidate-resource-secrets";
+  return mode.length > 32 ? mode.slice("recovery-".length) : mode;
+}
 
 async function main() {
   const [mode, name, ...args] = process.argv.slice(2);
@@ -53,8 +66,8 @@ async function main() {
       );
     const selected = process.env.STACK ?? "local";
     const signal = cancellable ? interruption().signal : undefined;
-    // Lock records allow at most 32 characters. Preserve the full action name.
-    const operation = mode.length > 32 ? mode.slice("recovery-".length) : mode;
+    // The on-disk lock has a 32-character operation field.
+    const operation = recoveryLockName(mode);
     await withStackOperation(selected, operation, async () => {
       const stack = await loadStack(selected);
       if (mode === "recovery-enroll") {

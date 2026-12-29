@@ -17,8 +17,9 @@ revoke tokens or administer the server. UserInfo rejects resource access tokens.
 
 First register an application and protected resource using the
 [registration API](registration.md). A live platform-administrator browser session
-is required to manage its introspection credential. Writes require authentication
-within the last five minutes, the configured Origin and `X-Darkhorse-CSRF: 1`.
+is required to manage its introspection credential through this API. Writes
+require authentication within the last five minutes, the configured Origin
+and `X-Darkhorse-CSRF: 1`.
 They recheck that authority inside the committing transaction.
 
 Send JSON to `POST /api/admin/resource-introspection`:
@@ -66,6 +67,12 @@ record identifying the verified administrator, resource, revision, event and tim
 Audit failure rolls back the entire change. IDs and owning application are immutable.
 The body limit is 2048 bytes, with 16 concurrent administrator-route admissions
 per replica. There is no management console form for this lifecycle yet.
+
+[Quarantined Compose recovery](compose.md#invalidate-restored-resource-introspection-secrets)
+uses a separate signed approval to retire all restored resource introspection
+secrets in batches. Each nonempty batch advances the shared policy revision
+once and records one aggregate receipt. Resource registration state and
+revisions stay unchanged. This action issues no replacement secrets.
 
 ## Backend protocol and authorization
 

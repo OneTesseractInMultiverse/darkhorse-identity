@@ -144,16 +144,16 @@ export async function seedRecoveryRoles(query) {
       assert.notEqual(current.principal_revision, archived.principal_revision);
       assert.notEqual(current.policy_revision, archived.policy_revision);
     },
-    async assertRows(database, keyBatches = 0) {
+    async assertRows(database, revisionAdvances = 0) {
       assert.deepEqual(
         await read(database),
         {
           ...archived,
           policy_revision: String(
-            BigInt(archived.policy_revision) + BigInt(keyBatches),
+            BigInt(archived.policy_revision) + BigInt(revisionAdvances),
           ),
         },
-        "only committed personal key batches advance the restored policy revision",
+        "only committed key and secret retirements advance the restored policy revision",
       );
       assert.deepEqual(
         await read("darkhorse"),
@@ -262,7 +262,8 @@ export async function prepareRecoveryRoleReview(
       await compare("review still reports the sealed import revision", exact, {
         authority_matches: true,
       });
-      await roles.assertRows(database, 3);
+      // Three personal key statements, 201 client rows and three resource statements.
+      await roles.assertRows(database, 3 + 201 + 3);
     },
     async qualify(database) {
       await roles.assertRows(database);

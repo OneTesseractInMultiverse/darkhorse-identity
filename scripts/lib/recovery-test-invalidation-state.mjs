@@ -31,10 +31,13 @@ export function preservedRows(mutable, extra) {
   ];
   const fingerprints = tables.map((table) => {
     const omit = mutable[table] ? ` - '${mutable[table]}'` : "";
-    return `'${table}', (SELECT sha256(convert_to(jsonb_agg(v ORDER BY v)::text,'UTF8'))
-    FROM (SELECT to_jsonb(t)${omit} AS v FROM public.${table} t) rows)`;
+    return `('${table}', (SELECT sha256(convert_to(jsonb_agg(v ORDER BY v)::text,'UTF8'))
+    FROM (SELECT to_jsonb(t)${omit} AS v FROM public.${table} t) rows))`;
   });
-  return `json_build_object(${fingerprints.join(",\n    ")})`;
+  // A complete registration and grant snapshot exceeds the 50 key/value
+  // pairs accepted by a single json_build_object call.
+  return `(SELECT json_object_agg(name, digest) FROM (VALUES
+    ${fingerprints.join(",\n    ")}) fingerprints(name, digest))`;
 }
 
 export async function checkUnexpectedTrigger(query, database, table, deny) {

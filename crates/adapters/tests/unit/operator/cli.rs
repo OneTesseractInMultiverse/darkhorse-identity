@@ -970,6 +970,14 @@ fn recovery_verify_invalidation_checks_only_a_detached_approval() {
         ("verify-invalidation", InvalidationScope::Tokens),
         (sessions, InvalidationScope::SessionsAndCodes),
         (keys, InvalidationScope::PersonalKeys),
+        (
+            "verify-client-secret-invalidation",
+            InvalidationScope::ClientSecrets,
+        ),
+        (
+            "verify-resource-secret-invalidation",
+            InvalidationScope::ResourceIntrospectionSecrets,
+        ),
     ] {
         assert!(!help.contains(name));
         let check = run(&["operator", "recovery", name, "--output", "json"]);
@@ -998,4 +1006,22 @@ fn recovery_verify_invalidation_checks_only_a_detached_approval() {
         panic!("expected personal key verification help");
     };
     assert!(help.contains("claves de API personales"));
+}
+
+#[test]
+fn recovery_secret_invalidation_verifiers_have_scope_specific_spanish_help() {
+    for (name, subject) in [
+        ("verify-client-secret-invalidation", "secretos de cliente"),
+        (
+            "verify-resource-secret-invalidation",
+            "introspección de recursos",
+        ),
+    ] {
+        let Plan::Display(help) =
+            parse(&["--locale", "es", "operator", "recovery", name, "--help"]).unwrap()
+        else {
+            panic!("expected verification help for {name}");
+        };
+        assert!(help.contains("sin invalidar") && help.contains(subject));
+    }
 }

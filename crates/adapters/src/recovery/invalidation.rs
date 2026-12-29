@@ -13,6 +13,8 @@ pub enum InvalidationScope {
     Tokens,
     SessionsAndCodes,
     PersonalKeys,
+    ClientSecrets,
+    ResourceIntrospectionSecrets,
 }
 
 impl InvalidationScope {
@@ -21,6 +23,10 @@ impl InvalidationScope {
             Self::Tokens => "darkhorse.recovery.invalidate-tokens.v1",
             Self::SessionsAndCodes => "darkhorse.recovery.invalidate-sessions-codes.v1",
             Self::PersonalKeys => "darkhorse.recovery.invalidate-personal-keys.v1",
+            Self::ClientSecrets => "darkhorse.recovery.invalidate-client-secrets.v1",
+            Self::ResourceIntrospectionSecrets => {
+                "darkhorse.recovery.invalidate-resource-introspection-secrets.v1"
+            }
         }
     }
 }

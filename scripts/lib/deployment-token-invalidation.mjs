@@ -245,3 +245,15 @@ export function invalidateSessionsAndCodes(stack, files, options = {}) {
 export function invalidatePersonalKeys(stack, files, options = {}) {
   return invalidate("personal-keys", stack, files, options);
 }
+
+export function invalidateClientSecrets(stack, files, options = {}) {
+  return invalidate("client-secrets", stack, files, options);
+}
+
+export function invalidateResourceIntrospectionSecrets(
+  stack,
+  files,
+  options = {},
+) {
+  return invalidate("resource-introspection-secrets", stack, files, options);
+}

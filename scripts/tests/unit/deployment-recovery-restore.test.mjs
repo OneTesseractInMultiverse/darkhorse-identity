@@ -63,10 +63,10 @@ if (args.includes("ps")) {
   if (scenario === "unsigned" || input.archive_sha256 !== record.archive_sha256) process.exit(1);
   fs.writeFileSync(process.env.ARCHIVE, "overwritten after verification");
   console.log(JSON.stringify({schema_version: 1, ok: true, data: {verified: true}}));
-} else if (args.includes("verify-invalidation") || args.includes("verify-session-invalidation") || args.includes("verify-personal-key-invalidation")) {
+} else if (args.includes("verify-invalidation") || args.includes("verify-session-invalidation") || args.includes("verify-personal-key-invalidation") || args.includes("verify-client-secret-invalidation") || args.includes("verify-resource-secret-invalidation")) {
   const input=JSON.parse(fs.readFileSync(0));
   const {action,...approval}=JSON.parse(input.approval);
-  log({step:"approval", sessions:args.includes("verify-session-invalidation"), keys:args.includes("verify-personal-key-invalidation")});
+  log({step:"approval", verifier:args.at(-1), sessions:args.includes("verify-session-invalidation"), keys:args.includes("verify-personal-key-invalidation")});
   if(process.env.WIDEN)approval.expires_at+=60;
   const approval_sha256=crypto.createHash("sha256").update(input.approval).digest("hex");
   console.log(JSON.stringify({schema_version:1,ok:true,data:{verified:true,...approval,approval_sha256}}));
@@ -106,11 +106,13 @@ if (args.includes("ps")) {
     const input = fs.readFileSync(0, "utf8");
     const sessions=input.includes("INSERT INTO public.recovery_invalidation_audit");
     const keys=input.includes("INSERT INTO public.recovery_personal_key_audit");
-    if(keys || sessions || input.includes("INSERT INTO public.token_audit")) {
-      log({step:"batch",args,sessions,keys});
+    const secret = input.includes("INSERT INTO public.recovery_secret_audit");
+    const target = /UPDATE ONLY public\\.(oauth_client_secrets|resource_introspection_secrets)/.exec(input)?.[1];
+    if(secret || keys || sessions || input.includes("INSERT INTO public.token_audit")) {
+      log({step:"batch",args,sessions,keys,target});
       if(!fs.existsSync(process.env.OPEN))process.exit(1);
       if(process.env.DENIED){console.error("private rows");process.exit(3);}
-      console.log(process.env.BATCH??(keys?"1|f":"1|3|f"));
+      console.log(process.env.BATCH??(keys||secret?"1|f":"1|3|f"));
       process.exit(0);
     }
     if (input.includes("FROM ONLY public.access_tokens LIMIT 10000")) {
@@ -571,6 +573,13 @@ async function invalidation(t) {
     run,
     runSessions,
     runKeys,
+    runClients: (changes = {}) =>
+      run({ action: clientAction, ...changes }, "invalidateClientSecrets"),
+    runResources: (changes = {}) =>
+      run(
+        { action: resourceAction, ...changes },
+        "invalidateResourceIntrospectionSecrets",
+      ),
     events,
     approval,
   };
@@ -938,5 +947,161 @@ test("personal key interrupted login must be resealed before the next authorized
     "batch",
     "seal",
   ]);
+  assert.equal(await f.inspect(), database);
+});
+
+const clientAction = "darkhorse.recovery.invalidate-client-secrets.v1";
+const resourceAction =
+  "darkhorse.recovery.invalidate-resource-introspection-secrets.v1";
+
+test("secret approvals cannot be exchanged, extended, rebound or used for unrelated operations", async (t) => {
+  const f = await invalidation(t);
+  const clients = f.runClients,
+    resources = f.runResources;
+  for (const [run, other] of [
+    [clients, resourceAction],
+    [resources, clientAction],
+  ]) {
+    for (const changes of [
+      { action: other },
+      { action: f.approval.action },
+      { action: keyAction },
+      { action: sessionAction },
+      { expires_at: 1 },
+      { completion_sha256: "ab".repeat(32) },
+      { operation: f.record.deployment },
+    ])
+      await assert.rejects(run(changes), /approval/i);
+    f.env.WIDEN = "1";
+    await assert.rejects(run(), /approval/i);
+    delete f.env.WIDEN;
+  }
+  for (const run of [f.run, f.runKeys, f.runSessions]) {
+    for (const action of [clientAction, resourceAction])
+      await assert.rejects(run({ action }), /approval/i);
+  }
+  assert.deepEqual(await f.events(), []);
+});
+
+test("secret batches resume independently in either order and reject unconfirmed replies", async (t) => {
+  const f = await invalidation(t);
+  const receipt = (action, status) => ({
+    schema_version: 1,
+    operation,
+    completion_sha256: f.approval.completion_sha256,
+    status,
+    action,
+  });
+  f.env.BATCH = "100|t";
+  assert.deepEqual(await f.runResources(), receipt(resourceAction, "pending"));
+  assert.deepEqual(await f.runClients(), receipt(clientAction, "pending"));
+  f.env.BATCH = "1|1|f";
+  await assert.rejects(f.runResources(), /batch.*unconfirmed/i);
+  f.env.BATCH = "99|t";
+  await assert.rejects(f.runClients(), /batch.*unconfirmed/i);
+  f.env.BATCH = "0|f";
+  assert.deepEqual(
+    await f.runClients({ issued_at: f.approval.issued_at + 1 }),
+    receipt(clientAction, "complete"),
+  );
+  assert.deepEqual(await f.runResources(), receipt(resourceAction, "complete"));
+  assert.deepEqual(await f.runClients(), receipt(clientAction, "complete"));
+  assert.deepEqual(await f.runResources(), receipt(resourceAction, "complete"));
+  await assert.rejects(f.runResources({ expires_at: 1 }), /approval/i);
+  await assert.rejects(f.runClients({ expires_at: 1 }), /approval/i);
+  const calls = await f.calls();
+  const client = "oauth_client_secrets",
+    resource = "resource_introspection_secrets";
+  const batches = calls.filter((c) => c.step === "batch");
+  assert.deepEqual(
+    batches.map((c) => c.target),
+    [resource, client, resource, client, client, resource],
+  );
+  const verifiers = calls
+    .filter((c) => c.step === "approval")
+    .map((c) => c.verifier);
+  const cv = "verify-client-secret-invalidation",
+    rv = "verify-resource-secret-invalidation";
+  assert.deepEqual(verifiers, [rv, cv, rv, cv, cv, rv, cv, rv, rv, cv]);
+  for (const { args } of batches) {
+    assert.ok(args.includes("65534:65534"));
+    assert.equal(args[args.indexOf("-d") + 1], database);
+    assert.equal(args[args.indexOf("-U") + 1], database);
+  }
+  assert.deepEqual(
+    await f.events(),
+    Array(6).fill(["activate", "batch", "seal"]).flat(),
+  );
+});
+
+test("secret journals reject removal and substitution of another scope's completion", async (t) => {
+  const f = await invalidation(t);
+  await f.runClients();
+  const names = await readdir(f.dir);
+  const journal = (prefix) =>
+    join(
+      f.dir,
+      names.find((n) => n.startsWith(prefix)),
+    );
+  const target = journal("resource-secret-invalidation-");
+  await rm(target, { recursive: true });
+  await assert.rejects(f.runResources(), /journal/i);
+  await rename(journal("client-secret-invalidation-"), target);
+  await assert.rejects(f.runResources(), /journal/i);
+  await assert.rejects(f.runClients(), /journal/i);
+  assert.deepEqual(await f.events(), ["activate", "batch", "seal"]);
+});
+
+test("interrupted secret writer requires a pending journal and renewed authorization before closing", async (t) => {
+  const f = await invalidation(t);
+  f.env.NO_SEAL = "1";
+  await assert.rejects(f.runClients(), /seal/i);
+  delete f.env.NO_SEAL;
+  await assert.rejects(f.inspect());
+  await assert.rejects(f.runResources(), /journal/i);
+  await assert.rejects(f.runClients({ expires_at: 1 }), /approval/i);
+  assert.deepEqual(await f.events(), ["activate", "batch", "seal"]);
+  assert.equal((await f.runClients()).status, "complete");
+  assert.deepEqual((await f.events()).slice(3), [
+    "seal",
+    "activate",
+    "batch",
+    "seal",
+  ]);
+  assert.equal(await f.inspect(), database);
+});
+
+test("two pending secret actions always seal an interrupted login before a fresh scoped grant", async (t) => {
+  const f = await invalidation(t);
+  f.env.BATCH = "100|t";
+  assert.equal((await f.runResources()).status, "pending");
+  f.env.NO_SEAL = "1";
+  await assert.rejects(f.runClients(), /seal/i);
+  delete f.env.NO_SEAL;
+  await assert.rejects(f.inspect());
+  await assert.rejects(f.runResources({ action: clientAction }), /approval/i);
+  await assert.rejects(f.runClients({ action: resourceAction }), /approval/i);
+  assert.deepEqual(
+    await f.events(),
+    Array(2).fill(["activate", "batch", "seal"]).flat(),
+  );
+  f.env.BATCH = "0|f";
+  assert.equal((await f.runResources()).status, "complete");
+  assert.deepEqual((await f.events()).slice(6), [
+    "seal",
+    "activate",
+    "batch",
+    "seal",
+  ]);
+  assert.equal((await f.runClients()).status, "complete");
+  assert.deepEqual(
+    (await f.calls()).filter((c) => c.step === "batch").map((c) => c.target),
+    [
+      "resource_introspection_secrets",
+      "oauth_client_secrets",
+      "resource_introspection_secrets",
+      "oauth_client_secrets",
+    ],
+  );
   assert.equal(await f.inspect(), database);
 });
