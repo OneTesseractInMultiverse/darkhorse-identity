@@ -20,6 +20,7 @@ async fn initialize_journal(db: &Database) {
 async fn fresh_upgrade_and_noop_preserve_baseline_and_step_receipts() {
     for version in [
         0, 22, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+        45,
     ] {
         let db = Database::at_version(version).await;
         assert!(db.store.inspect_migration(id(1)).await.unwrap().is_none());
@@ -32,7 +33,7 @@ async fn fresh_upgrade_and_noop_preserve_baseline_and_step_receipts() {
         db.store.migrate_operation(id(1)).await.unwrap();
         let record = db.store.inspect_migration(id(1)).await.unwrap().unwrap();
         assert!(record.completed_ms.is_some());
-        assert_eq!(record.steps.len(), 45);
+        assert_eq!(record.steps.len(), 46);
         assert_eq!(
             record.steps.iter().filter(|s| s.already_applied).count(),
             version as usize
@@ -43,7 +44,7 @@ async fn fresh_upgrade_and_noop_preserve_baseline_and_step_receipts() {
                 .iter()
                 .filter(|s| s.completed_ms.is_some())
                 .count(),
-            45 - version as usize
+            46 - version as usize
         );
         assert!(record.steps.iter().all(|s| s.current_matches));
         let before = history(&db).await;
@@ -153,7 +154,7 @@ async fn journal_failure_prevents_changes_and_completion_failure_keeps_steps() {
             assert!(record.completed_ms.is_none());
             assert!(record.steps[23].completed_ms.is_some());
             assert!(record.steps.iter().all(|s| s.current_matches));
-            assert_eq!(history(&db).await, 45);
+            assert_eq!(history(&db).await, 46);
         }
         db.pool.close().await;
     }
@@ -177,7 +178,7 @@ async fn concurrent_migrators_serialize_and_history_drift_does_not_rewrite_recei
             .filter(|s| s.completed_ms.is_some())
             .count();
     }
-    assert_eq!(applied, 23);
+    assert_eq!(applied, 24);
     sqlx::query("UPDATE _sqlx_migrations SET checksum='\\x00' WHERE version=24")
         .execute(&db.pool)
         .await
@@ -201,7 +202,7 @@ async fn concurrent_migrators_serialize_and_history_drift_does_not_rewrite_recei
 }
 #[tokio::test]
 async fn lost_intent_step_and_final_commit_replies_are_inspectable() {
-    for commit in 1..=24 {
+    for commit in 1..=25 {
         let db = Database::at_version(23).await;
         let (store, proxy) = super::limiter_activation::lost_nth_commit(&db.pool, commit).await;
         assert_eq!(store.migrate_operation(id(1)).await, Err(Error::Uncertain));
@@ -209,8 +210,8 @@ async fn lost_intent_step_and_final_commit_replies_are_inspectable() {
         let record = db.store.inspect_migration(id(1)).await.unwrap().unwrap();
         assert_eq!(record.steps[23].completed_ms.is_some(), commit >= 2);
         assert_eq!(record.steps[23].current_matches, commit >= 2);
-        assert_eq!(record.completed_ms.is_some(), commit == 24);
-        assert_eq!(history(&db).await, 23 + (commit - 1).min(22) as i64);
+        assert_eq!(record.completed_ms.is_some(), commit == 25);
+        assert_eq!(history(&db).await, 23 + (commit - 1).min(23) as i64);
         store.close().await;
         db.pool.close().await;
     }

@@ -144,11 +144,16 @@ export async function seedRecoveryRoles(query) {
       assert.notEqual(current.principal_revision, archived.principal_revision);
       assert.notEqual(current.policy_revision, archived.policy_revision);
     },
-    async assertRows(database) {
+    async assertRows(database, keyBatches = 0) {
       assert.deepEqual(
         await read(database),
-        archived,
-        "review preserves the restored authority and revisions",
+        {
+          ...archived,
+          policy_revision: String(
+            BigInt(archived.policy_revision) + BigInt(keyBatches),
+          ),
+        },
+        "only committed personal key batches advance the restored policy revision",
       );
       assert.deepEqual(
         await read("darkhorse"),
@@ -253,6 +258,12 @@ export async function prepareRecoveryRoleReview(
     },
     overflow: roles.overflow,
     assertDenied,
+    async checkAfterInvalidation(database) {
+      await compare("review still reports the sealed import revision", exact, {
+        authority_matches: true,
+      });
+      await roles.assertRows(database, 3);
+    },
     async qualify(database) {
       await roles.assertRows(database);
       await assertDenied("missing independent decision", {

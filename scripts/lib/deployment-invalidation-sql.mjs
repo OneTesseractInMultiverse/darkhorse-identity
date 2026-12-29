@@ -1,13 +1,13 @@
 const recovery = /^dh_recovery_([0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15})$/;
 
-// Compiled from static, migration-specific declarations in the two adapters.
+// Compiled from static, migration-specific declarations in the batch adapters.
 // Never splice input from the restore or an approval into the catalog check.
 export const grantChecks = `  ('public.oidc_identity_scopes(pg_catalog.text[])', '9914e1b3e1c8083c6302993d5a10a966a0a0b4dddcb5836d24b93e6372102c5b'),
   ('public.capability_ceiling_valid(pg_catalog.uuid[])', '636ea57076b88490da9c3bc062d9129e27d6604d67a91952f01672420488fae9'),
   ('public.resource_token_scopes(pg_catalog.text[])', '3b99a81e326087b3eeef019ede8f8d8940aae802567b36e3406cd24f24fb5639')`;
 
-export function immutableAudit(table, trigger) {
-  return `('${table}', '${trigger}', 27, 'public.forbid_mutation()', '180e3bea741437195dbc29e2f60b2ff3fb35a32ad025a7a3d7a0a12beaa7bd9d')`;
+export function immutableAudit(table, trigger, definition) {
+  return `('${table}', '${trigger}', 27, 'public.forbid_mutation()', '180e3bea741437195dbc29e2f60b2ff3fb35a32ad025a7a3d7a0a12beaa7bd9d'${definition ? `, '${definition}'` : ""})`;
 }
 
 // The first column is the single-column primary key. Pin the whole row for
@@ -20,6 +20,7 @@ export function invalidationCatalog({
   identities,
   partialIndex,
   triggers,
+  pinTriggerDefinitions = false,
   helpers,
   keys,
 }) {
@@ -29,6 +30,12 @@ export function invalidationCatalog({
         `('${table}', '${field}', 'pg_catalog.${type}'::pg_catalog.regtype, ${position === 0})`,
     ),
   );
+
+  // Column conditions, WHEN predicates and deferred constraint triggers
+  // require the complete declaration in addition to the function body.
+  const declaration = pinTriggerDefinitions
+    ? `pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(pg_catalog.pg_get_triggerdef(t.oid), 'UTF8')), 'hex') = e.definition`
+    : `t.tgqual IS NULL AND t.tgattr = ''::pg_catalog.int2vector AND t.tgconstraint = 0`;
 
   return `LOCK TABLE ONLY public.${Object.keys(relations).join(",\n           ONLY public.")} IN SHARE ROW EXCLUSIVE MODE;
 WITH required(relation, attribute, datatype, key_column) AS (VALUES
@@ -45,10 +52,10 @@ WITH required(relation, attribute, datatype, key_column) AS (VALUES
     AND NOT EXISTS (SELECT FROM pg_catalog.pg_inherits h WHERE h.inhrelid = c.oid)
 ), writes AS (
   SELECT * FROM protected WHERE relname IN ('${writes.join("', '")}')
-), triggers(relation, name, bits, routine, digest) AS (VALUES
+), triggers(relation, name, bits, routine, digest${pinTriggerDefinitions ? ", definition" : ""}) AS (VALUES
 ${triggers}
-), helpers(routine, digest) AS (VALUES
-${helpers}
+), helpers(routine, digest) AS (
+${helpers ? "VALUES\n" + helpers : "SELECT NULL::text, NULL::text WHERE false"}
 ), routines AS (
   SELECT routine, digest, 'plpgsql' AS language, 'v' AS volatility FROM triggers
   UNION ALL SELECT routine, digest, 'sql', 'i' FROM helpers
@@ -117,7 +124,7 @@ AND (SELECT pg_catalog.count(*) FROM triggers) = (
   SELECT pg_catalog.count(*) FROM triggers e
   JOIN installed t ON t.relname = e.relation AND t.tgname = e.name
   WHERE NOT t.tgisinternal AND t.tgtype = e.bits AND t.tgfoid = e.routine::pg_catalog.regprocedure
-    AND t.tgqual IS NULL AND t.tgattr = ''::pg_catalog.int2vector AND t.tgnargs = 0 AND t.tgconstraint = 0
+    AND t.tgnargs = 0 AND ${declaration}
 )
 AND NOT EXISTS (
   SELECT FROM pg_catalog.pg_constraint c JOIN writes w ON w.oid = c.conrelid

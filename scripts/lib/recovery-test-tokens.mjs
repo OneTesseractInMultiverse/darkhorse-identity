@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {
   checkUnexpectedTrigger,
   preservedRows,
-} from "./recovery-test-invalidation.mjs";
+} from "./recovery-test-invalidation-state.mjs";
 
 // Retain the real exchange and extend this stopped disposable source with
 // expired digest-only grants. Exercise two full batches, an uneven tail,
@@ -76,7 +76,7 @@ SELECT json_build_object(
     FROM public.token_audit a WHERE event NOT IN ('access_revoked','refresh_revoked')),
   'preserved', ${preservedRows(
     { access_tokens: "revoked", refresh_families: "revoked" },
-    ["recovery_invalidation_audit"],
+    ["recovery_invalidation_audit", "recovery_personal_key_audit"],
   )})`;
 
 async function checkWriteFailures(query, database, deny) {

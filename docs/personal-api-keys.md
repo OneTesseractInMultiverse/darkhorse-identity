@@ -37,7 +37,7 @@ The migration establishes a deployment-wide policy in PostgreSQL:
 
 Expiration is calculated from the primary database clock at issuance. The optional no-expiration choice remains explicit in the form. The persisted policy supports defaults and maximums from 1–3650 days and can prohibit new nonexpiring keys. Policy changes advance the common revision and affect future issuance. They do not silently change already issued lifetimes. A public policy-management workflow is not implemented yet. Operators must not use application credentials for ad hoc schema or policy administration.
 
-Creation and revocation require a live original browser session and authentication within five minutes. Listing requires a live session. Management never accepts an API key or a caller-supplied owner identity as the actor. CSRF and exact-origin checks protect mutations. Requests are size bounded, concurrent handlers are limited, and database operations use the existing deadlines.
+Creation and revocation through the console require a live original browser session and authentication within five minutes. Listing requires a live session. Management never accepts an API key or a caller-supplied owner identity as the actor. CSRF and exact-origin checks protect mutations. Requests are size bounded, concurrent handlers are limited, and database operations use the existing deadlines.
 
 ## Transactions and credential storage
 
@@ -45,7 +45,15 @@ Creation checks authority before generating secret material. The final transacti
 
 Keys contain 256 bits from the operating system's random generator, encoded as `dk_` followed by 64 lowercase hexadecimal characters. Their public credential ID is independently generated. PostgreSQL stores a domain-separated SHA-256 verifier with an explicit scheme version. The raw secret never crosses the storage port. The initial key response reveals the secret once, after commit. Read APIs contain neither secrets nor verifiers. The browser clears the displayed secret on acknowledgement, navigation, hiding, and component teardown. It does not persist it in web storage or copy it automatically.
 
-If a response is lost, issuance may already have committed. Clients must refresh the key list, identify and revoke the unwanted key, and create a replacement. They must not automatically retry creation. Revocation is owner-scoped and idempotent. Audit failure rolls it back with the credential change.
+If a response is lost, issuance may already have committed. Clients must refresh the key list, identify and revoke the unwanted key, and create a replacement. They must not automatically retry creation. Console revocation is owner-scoped and idempotent. Audit failure rolls it back with the credential change.
+
+During [quarantined Compose recovery](compose.md#invalidate-restored-personal-api-keys),
+an independently signed approval authorizes batch revocation of restored
+personal keys, including expired and nonexpiring keys. Each nonempty batch
+sets the credential revocation flags, advances the policy revision once and
+records a separate aggregate audit receipt. Key metadata, grants, verifiers
+and browser-session audit records remain intact. Recovery does not issue new
+keys or reopen the service.
 
 ## HTTP interfaces
 

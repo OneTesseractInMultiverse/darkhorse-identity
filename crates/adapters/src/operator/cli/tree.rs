@@ -87,6 +87,9 @@ pub(super) enum Recovery {
     /// Verify the signed approval without invalidating browser sessions or authorization codes.
     #[command(hide = true)]
     VerifySessionInvalidation,
+    /// Verify the signed approval without invalidating personal API keys.
+    #[command(hide = true)]
+    VerifyPersonalKeyInvalidation,
 }
 
 #[derive(Args)]

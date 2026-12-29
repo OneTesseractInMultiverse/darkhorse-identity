@@ -1,64 +1,19 @@
 import assert from "node:assert/strict";
 import { createHash, sign } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { mkdtempDisposable, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { run } from "./command.mjs";
 import { compose } from "./deployment-operations.mjs";
 import { readLogoutSnapshot } from "./logout-restore-fixture.mjs";
 import { assertLogoutRestore } from "./logout-restore-snapshot.mjs";
+import { qualifyPersonalKeys } from "./recovery-test-personal-keys.mjs";
+import { qualifySessionCodes } from "./recovery-test-sessions-codes.mjs";
+import { qualifyTokens } from "./recovery-test-tokens.mjs";
 import { checkQuarantinedStarts } from "./recovery-test-serving.mjs";
 import {
   assertQuarantineConnectionsDenied,
   requireQuarantine,
 } from "./restore-quarantine-fixture.mjs";
-
-// Fingerprint complete multisets so assertions never print credential data.
-// Only the two terminal flags approved for this command may change.
-export function preservedRows(mutable, extra) {
-  const tables = [
-    "authorization_codes",
-    "authorization_requests",
-    "refresh_tokens",
-    "access_tokens",
-    "refresh_families",
-    "browser_sessions",
-    "credentials",
-    "password_credentials",
-    "personal_keys",
-    "personal_key_verifiers",
-    "oauth_clients",
-    "oauth_client_secrets",
-    "resource_introspection_secrets",
-    "signing_keys",
-    "session_audit",
-    "consent_audit",
-    "oauth_consents",
-    "authorization_resource_grants",
-    ...extra,
-  ];
-  const fingerprints = tables.map((table) => {
-    const omit = mutable[table] ? ` - '${mutable[table]}'` : "";
-    return `'${table}', (SELECT sha256(convert_to(jsonb_agg(v ORDER BY v)::text,'UTF8'))
-    FROM (SELECT to_jsonb(t)${omit} AS v FROM public.${table} t) rows)`;
-  });
-  return `json_build_object(${fingerprints.join(",\n    ")})`;
-}
-
-export async function checkUnexpectedTrigger(query, database, table, deny) {
-  await query(
-    `BEGIN;
-    CREATE TRIGGER unexpected BEFORE UPDATE ON public.${table}
-      FOR EACH ROW EXECUTE FUNCTION public.forbid_mutation();
-    ALTER TABLE public.${table} DISABLE TRIGGER unexpected;
-    COMMIT;`,
-    database,
-  );
-  try {
-    await deny("even a disabled extra trigger must block invalidation");
-  } finally {
-    await query(`DROP TRIGGER unexpected ON public.${table}`, database);
-  }
-}
 
 function loseReply(command, args, options) {
   // This caller passes no output back and dies after the real command exits
@@ -70,7 +25,36 @@ function loseReply(command, args, options) {
   );
 }
 
-function invalidationCommand(fixture, inspectTarget, name) {
+// On the disposable stack, forward every real Docker invocation. Discard
+// only the restricted writer's final reply, before the host can finish its
+// journal. The next process has to execute the zero-key SQL branch.
+async function loseDatabaseReply(directory, database, invalidate) {
+  requireQuarantine(database);
+  await using bin = await mkdtempDisposable(join(directory, "lost-reply-"));
+  await writeFile(
+    join(bin.path, "docker"),
+    `#!/bin/sh
+set -eu
+export PATH="\${PATH#*:}"
+case " $* " in
+  *" -U ${database} -d ${database} "*) exec docker "$@" >/dev/null ;;
+  *) exec docker "$@" ;;
+esac
+`,
+    { mode: 0o700, flag: "wx" },
+  );
+  const lost = await invalidate((command, args, options) =>
+    run(command, args, {
+      ...options,
+      env: { ...options.env, PATH: bin.path + ":" + options.env.PATH },
+    }),
+  );
+  assert.ok(Number.isInteger(lost.code) && lost.code > 0);
+  assert.equal(lost.stdout, "");
+  assert.match(lost.stderr, /Invalidation batch outcome unconfirmed\./);
+}
+
+function invalidationCommand(fixture, inspectTarget, name, rehearse) {
   const target = `stack-recovery-invalidate-${name}`;
   const action = `darkhorse.recovery.invalidate-${name}.v1`;
   const paths = {
@@ -101,9 +85,137 @@ function invalidationCommand(fixture, inspectTarget, name) {
   return {
     action,
     paths,
+    name,
+    rehearse,
     approve,
     assertDenied,
     invalidate: (execute) => inspectTarget(target, paths, execute),
+  };
+}
+
+async function checkApprovals(command, commands, approval, wrongSigner) {
+  const { action, approve, assertDenied, paths } = command;
+  async function rejectApproval(label) {
+    const result = await assertDenied(label);
+    assert.match(result.stderr, /Invalidation approval denied\./);
+  }
+  for (const other of commands) {
+    if (other === command) continue;
+    await approve({ ...approval, action: other.action });
+    await rejectApproval(`${other.action} cannot approve ${action}`);
+  }
+  await approve(approval);
+  await assertDenied("admission alone cannot authorize invalidation", {
+    RECOVERY_INVALIDATION_APPROVAL: undefined,
+  });
+  await assertDenied("the original request must still verify", {
+    RECOVERY_SIGNATURE: paths.RECOVERY_INVALIDATION_SIGNATURE,
+  });
+  await approve(approval, wrongSigner);
+  await rejectApproval("the independent approval needs the enrolled signer");
+  await approve({ ...approval, completion_sha256: approval.archive_sha256 });
+  await rejectApproval("signed approval for a different completion record");
+  return approve(approval);
+}
+
+async function interruptWriter(
+  { stack, database, query, inventory },
+  operation,
+) {
+  // Recreate the exact grants left by a host crash after opening the
+  // dedicated writer. Only the disposable fixture has this authority.
+  const owner = "dh_restore_" + operation.replaceAll("-", "");
+  await query(`BEGIN;
+    GRANT ${owner} TO ${database} WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
+    GRANT CONNECT ON DATABASE ${database} TO ${database};
+    ALTER ROLE ${database} LOGIN;
+    COMMIT;`);
+  const interrupted = await inventory();
+  assert.notEqual(interrupted.code, 0);
+  assert.equal(interrupted.stdout, "");
+  await checkQuarantinedStarts(stack);
+}
+
+function actionChecks(command, commands, context) {
+  const { binding, wrongSigner, stack, database, query } = context;
+  const { operation, completion_sha256 } = binding;
+  const { action, approve, assertDenied, invalidate } = command;
+  const approval = { action, ...binding };
+  let expiry = approval.expires_at;
+  function renew() {
+    expiry += 60;
+    return approve({ ...approval, expires_at: expiry });
+  }
+
+  async function advance(status) {
+    if (status === "pending")
+      await assertQuarantineConnectionsDenied(compose, stack, database);
+    const result = await invalidate();
+    assert.equal(result.code, 0, `authorized ${action} must succeed`);
+    assert.equal(
+      result.stdout,
+      JSON.stringify({
+        schema_version: 1,
+        operation,
+        completion_sha256,
+        status,
+        ...(command.name === "tokens" ? {} : { action }),
+      }) + "\n",
+    );
+  }
+
+  async function interruptAndLoseReply() {
+    await interruptWriter(context, operation);
+    for (const other of commands) {
+      if (other === command) continue;
+      await other.approve({ action: other.action, ...binding });
+      await other.assertDenied(
+        `${other.action} cannot adopt an interrupted ${action} writer`,
+      );
+    }
+    await approve(approval, wrongSigner);
+    await assertDenied(
+      "an interrupted grant cannot bypass independent approval",
+    );
+    assert.equal(
+      await query(
+        `SELECT rolcanlogin FROM pg_roles WHERE rolname='${database}'`,
+      ),
+      "t",
+    );
+    const renewed = await renew();
+    const lost = await invalidate(loseReply);
+    assert.equal(lost.code, null);
+    assert.equal(lost.stdout, "");
+    return renewed;
+  }
+  return {
+    checkApprovals: () =>
+      checkApprovals(command, commands, approval, wrongSigner),
+    assertDenied,
+    advance,
+    interruptAndLoseReply,
+    loseFinalReply: () =>
+      loseDatabaseReply(context.directory, database, invalidate),
+    renew,
+  };
+}
+
+// Derive the only permitted differences independently from the stopped
+// source. Canonical UUID text and PostgreSQL UUIDs have the same order.
+function expectedLogout(source, revokedKeys) {
+  if (!revokedKeys) return source;
+  const ids = source.credentials
+    .filter((row) => row.kind === "personal_key" && row.revoked === "false")
+    .map((row) => row.id)
+    .sort();
+  const changed = new Set(ids.slice(0, revokedKeys));
+  assert.equal(changed.size, revokedKeys);
+  return {
+    ...source,
+    credentials: source.credentials.map((row) =>
+      changed.has(row.id) ? { ...row, revoked: "true" } : row,
+    ),
   };
 }
 
@@ -111,20 +223,23 @@ export function prepareRecoveryInvalidation(
   stack,
   fixture,
   request,
-  {
-    inventory,
-    checkReceipt,
-    inspectTarget,
-    qualifyTokens,
-    qualifySessionCodes,
-  },
+  { inventory, checkReceipt, inspectTarget },
 ) {
-  const tokens = invalidationCommand(fixture, inspectTarget, "tokens");
-  const sessions = invalidationCommand(
-    fixture,
-    inspectTarget,
-    "sessions-codes",
-  );
+  const commands = [
+    invalidationCommand(fixture, inspectTarget, "tokens", qualifyTokens),
+    invalidationCommand(
+      fixture,
+      inspectTarget,
+      "sessions-codes",
+      qualifySessionCodes,
+    ),
+    invalidationCommand(
+      fixture,
+      inspectTarget,
+      "personal-keys",
+      qualifyPersonalKeys,
+    ),
+  ];
   async function qualify(database, query, logoutBefore) {
     const { deployment, issuer, operation, archive_sha256 } = request;
     assert.match(stack.settings.name, /^verify-[0-9a-f]{12}$/);
@@ -144,9 +259,9 @@ export function prepareRecoveryInvalidation(
       expires_at: issued_at + 3600,
     };
 
-    async function checkSealed() {
+    async function checkSealed(revokedKeys = 0) {
       assertLogoutRestore(
-        logoutBefore,
+        expectedLogout(logoutBefore, revokedKeys),
         await readLogoutSnapshot(compose, stack, database),
       );
       await checkReceipt();
@@ -163,93 +278,20 @@ export function prepareRecoveryInvalidation(
       );
     }
 
-    for (const [command, other, rehearse] of [
-      [tokens, sessions, qualifyTokens],
-      [sessions, tokens, qualifySessionCodes],
-    ]) {
-      const { action, paths, approve, assertDenied, invalidate } = command;
-      const approval = { action, ...binding };
-      async function checkApprovals() {
-        await approve({ ...approval, action: other.action });
-        await assertDenied(`${other.action} cannot approve ${action}`);
-        await approve(approval);
-        await assertDenied("admission alone cannot authorize invalidation", {
-          RECOVERY_INVALIDATION_APPROVAL: undefined,
-        });
-        await assertDenied("the original request must still verify", {
-          RECOVERY_SIGNATURE: paths.RECOVERY_INVALIDATION_SIGNATURE,
-        });
-        await approve(approval, fixture.other);
-        await assertDenied(
-          "the independent approval needs the enrolled signer",
-        );
-        await approve({ ...approval, completion_sha256: archive_sha256 });
-        await assertDenied("signed approval for a different completion record");
-        return approve(approval);
-      }
-
-      async function advance(status) {
-        if (status === "pending")
-          await assertQuarantineConnectionsDenied(compose, stack, database);
-        const result = await invalidate();
-        assert.equal(result.code, 0, `authorized ${action} must succeed`);
-        assert.equal(
-          result.stdout,
-          JSON.stringify({
-            schema_version: 1,
-            operation,
-            completion_sha256,
-            status,
-            ...(command === sessions ? { action } : {}),
-          }) + "\n",
-        );
-      }
-
-      async function interruptAndLoseReply() {
-        // Recreate the exact grants left by a host crash after opening the
-        // dedicated writer. Only the disposable fixture has this authority.
-        const owner = "dh_restore_" + operation.replaceAll("-", "");
-        await query(`BEGIN;
-          GRANT ${owner} TO ${database} WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
-          GRANT CONNECT ON DATABASE ${database} TO ${database};
-          ALTER ROLE ${database} LOGIN;
-          COMMIT;`);
-        const interrupted = await inventory();
-        assert.notEqual(interrupted.code, 0);
-        assert.equal(interrupted.stdout, "");
-        await checkQuarantinedStarts(stack);
-        if (command === sessions)
-          await tokens.assertDenied(
-            "the completed token action cannot adopt an interrupted session writer",
-          );
-        await approve(approval, fixture.other);
-        await assertDenied(
-          "an interrupted grant cannot bypass independent approval",
-        );
-        assert.equal(
-          await query(
-            `SELECT rolcanlogin FROM pg_roles WHERE rolname='${database}'`,
-          ),
-          "t",
-        );
-        const renewed = await approve({
-          ...approval,
-          expires_at: approval.expires_at + 60,
-        });
-        const lost = await invalidate(loseReply);
-        assert.equal(lost.code, null);
-        assert.equal(lost.stdout, "");
-        return renewed;
-      }
-
-      await rehearse({
+    for (const command of commands) {
+      await command.rehearse({
         database,
         query,
-        checkApprovals,
         checkSealed,
-        assertDenied,
-        advance,
-        interruptAndLoseReply,
+        ...actionChecks(command, commands, {
+          binding,
+          wrongSigner: fixture.other,
+          directory: fixture.directory,
+          stack,
+          database,
+          query,
+          inventory,
+        }),
       });
       await assertQuarantineConnectionsDenied(compose, stack, database);
       await checkQuarantinedStarts(stack);
@@ -260,7 +302,7 @@ export function prepareRecoveryInvalidation(
     );
   }
   async function assertDenied(label) {
-    for (const command of [tokens, sessions]) {
+    for (const command of commands) {
       const denied = await command.assertDenied(label);
       assert.match(
         denied.stderr,

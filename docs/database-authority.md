@@ -149,14 +149,16 @@ split does not add administrative assurance to other command groups.
 ## Audit access and limitations
 
 Migration [0045](../crates/adapters/migrations/0045_recovery_invalidation_audit.sql)
-adds `recovery_invalidation_audit`. Neither `darkhorse_runtime` nor
-`darkhorse_operator` receives access to this table or its identity sequence.
-During [session and code invalidation](compose.md#invalidate-restored-browser-sessions-and-authorization-codes),
-the operation-specific login assumes the restored object-owner role in the
-quarantine database. Each nonempty transaction must insert and verify one
-aggregate audit row. A failure rolls back both sets of changes. The immutable
-row trigger rejects updates and deletes. The operator verifier itself has no
-database connection.
+adds `recovery_invalidation_audit` for [session and code invalidation](compose.md#invalidate-restored-browser-sessions-and-authorization-codes).
+Migration [0046](../crates/adapters/migrations/0046_recovery_personal_key_audit.sql)
+adds `recovery_personal_key_audit` for [personal API key invalidation](compose.md#invalidate-restored-personal-api-keys).
+Neither `darkhorse_runtime` nor `darkhorse_operator` receives access to these
+tables or their identity sequences. During each action the operation-specific
+login assumes the restored object-owner role in the quarantine database.
+Each nonempty transaction must insert and verify one aggregate audit row in
+the corresponding table. A failure rolls back all changes in that batch.
+Immutable row triggers reject updates and deletes. The operator verifiers
+have no database connection.
 
 There is no automatic audit deletion, retention deadline or public export
 endpoint. Runtime reads remain necessary for existing bounded admission queries.

@@ -1,3 +1,4 @@
+import { invalidationScope } from "./deployment-invalidation-scopes.mjs";
 import { lstat, mkdir, opendir } from "node:fs/promises";
 import { join, basename } from "node:path";
 import { syncDirectory } from "./deployment-recovery.mjs";
@@ -8,10 +9,9 @@ const uuid =
 const invalid = "Missing or unsafe invalidation journal.";
 
 // Retain the original token path and marker format. A completed tree from
-// either action must be rejected even if moved under the other root.
+// one action must be rejected even if moved under another root.
 function location(stack, operation, completion, scope) {
-  const sessions = scope === "sessions-codes";
-  if (!sessions && scope !== "tokens") throw new Error(invalid);
+  const { family, marker } = invalidationScope(scope);
   if (
     typeof operation !== "string" ||
     !uuid.test(operation) ||
@@ -19,14 +19,13 @@ function location(stack, operation, completion, scope) {
     !digest.test(completion)
   )
     throw new Error(invalid);
-  const family = sessions ? "session-code" : "token";
   return {
     path: join(
       stack.directory,
       `${family}-invalidation-${operation}-${completion}`,
     ),
-    start: sessions ? "sessions-started-" : "started-",
-    finish: sessions ? "sessions-complete-" : "complete-",
+    start: marker + "started-",
+    finish: marker + "complete-",
   };
 }
 

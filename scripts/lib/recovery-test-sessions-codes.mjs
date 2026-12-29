@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import {
+  checkAuditRollback,
   checkUnexpectedTrigger,
+  expectBatch,
   preservedRows,
-} from "./recovery-test-invalidation.mjs";
+} from "./recovery-test-invalidation-state.mjs";
 
 // Top up the stopped source with expired, digest-only rows. Retain the real
 // exchange, already revoked logout fixtures and consumed codes. A codes-only
@@ -62,32 +64,13 @@ const state = `SELECT json_build_object(
     FROM public.recovery_invalidation_audit ORDER BY id),
   'preserved', ${preservedRows(
     { browser_sessions: "revoked", authorization_codes: "consumed" },
-    ["token_audit", "principals", "security_state"],
+    [
+      "token_audit",
+      "principals",
+      "security_state",
+      "recovery_personal_key_audit",
+    ],
   )})`;
-
-async function checkAuditRollback(query, database, assertDenied) {
-  // Only in this disposable restore, force the next aggregate insert to
-  // collide with batch one's audit ID. Sequence advancement survives rollback
-  // and distinguishes the real insert failure from an earlier guard denial.
-  const sequence = "public.recovery_invalidation_audit_id_seq";
-  const latest = "(SELECT max(id) FROM public.recovery_invalidation_audit)";
-  await query(`SELECT setval('${sequence}',${latest},false)`, database);
-  try {
-    await assertDenied(
-      "aggregate audit insertion failure must roll back both updates",
-    );
-    assert.equal(
-      await query(
-        `SELECT is_called AND last_value=${latest} FROM ${sequence}`,
-        database,
-      ),
-      "t",
-      "the aggregate audit insert was reached",
-    );
-  } finally {
-    await query(`SELECT setval('${sequence}',${latest},true)`, database);
-  }
-}
 
 export async function qualifySessionCodes({
   query,
@@ -119,22 +102,9 @@ export async function qualifySessionCodes({
     const current = await read(database);
     if (proof) {
       const { audit } = expected;
-      assert.equal(current.audit.length, audit.length + 1);
-      const { id, occurred_ms } = current.audit.at(-1);
-      assert.ok(Number.isSafeInteger(id) && id > (audit.at(-1)?.id ?? 0));
-      assert.ok(
-        Number.isSafeInteger(occurred_ms) &&
-          occurred_ms >= proof.issued_at * 1000 &&
-          occurred_ms < proof.expires_at * 1000,
-      );
-      audit.push({
-        id,
-        operation: proof.operation,
-        completion_sha256: proof.completion_sha256,
-        approval_sha256: proof.approval_sha256,
+      expectBatch(audit, current.audit, proof, {
         sessions: expected.sessions - sessions,
         codes: expected.codes - codes,
-        occurred_ms,
       });
       expected.pending = remaining[audit.length - 1];
     }
@@ -155,7 +125,12 @@ export async function qualifySessionCodes({
   await checkProgress(200, 202);
   await advance("pending");
   await checkProgress(100, 102, approval);
-  await checkAuditRollback(query, database, assertDenied);
+  await checkAuditRollback(
+    query,
+    database,
+    "recovery_invalidation_audit",
+    assertDenied,
+  );
   await checkProgress(100, 102);
   const renewed = await interruptAndLoseReply();
   await checkProgress(0, 2, renewed);

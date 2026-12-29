@@ -2,8 +2,9 @@
 
 This is the authority inventory for the existing operator interface. The Clap
 command tree in [the CLI guide](cli.md) preserves these application operations.
-Account and catalog commands require per-command administrator authentication. Other
-operator commands still use deployment credentials. This does not complete
+Account and catalog commands require per-command administrator authentication.
+Recovery commands verify signed requests against an independently enrolled key.
+Other operator commands still use deployment credentials. This does not complete
 [#23](https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/23).
 Container location, Unix UID, command spelling, a supplied actor name, and `--yes`
 provide no application authority. `--yes` confirms intent only.
@@ -14,10 +15,9 @@ outcomes for password-authenticated account and catalog commands.
 
 ## Implemented command and dependency matrix
 
-All operator commands below can run with HTTP stopped. They use configured
-deployment credentials. They do not call an internal HTTP endpoint or start
-server maintenance workers. Help/version/invalid syntax use no runtime settings
-or service connections.
+All operator commands below can run with HTTP stopped. They do not call an
+internal HTTP endpoint or start server maintenance workers. Help, version and
+invalid syntax use no runtime settings or service connections.
 
 | Command                                                             | Required authority                                                                                                         | Commit or observation boundary                                                                                           |
 | ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
@@ -43,14 +43,16 @@ or service connections.
 | `operator recovery verify`                                          | Original signed request and matching external quarantine receipt                                                           | Confirms durable quarantine for the selected archive before offline import                                               |
 | `operator recovery verify-invalidation`                             | Signed approval for access tokens and refresh families, matching quarantine receipt and current validity window            | Verifies the token approval without changing the database                                                                |
 | `operator recovery verify-session-invalidation`                     | Signed approval for browser sessions and authorization codes, matching quarantine receipt and current validity window      | Verifies the session and code approval without changing the database                                                     |
+| `operator recovery verify-personal-key-invalidation`                | Signed approval for personal API keys, matching quarantine receipt and current validity window                             | Verifies the personal key approval without changing the database                                                         |
 | `operator recovery review-roles`                                    | Independent signed complete approval and matching external quarantine receipt                                              | Compares one caller-supplied snapshot. The managed command authenticates the snapshot against the sealed restore record. |
 | `operator redis status`                                             | Cache and limiter diagnostic credentials                                                                                   | Reachability and configuration, no admission decision                                                                    |
 | `operator resource/scope/role/capability list`                      | Runtime database, active limiter and fresh current-administrator password                                                  | Explicit selection, primary shared fence and read audit before bounded metadata output                                   |
 
-The managed Compose commands for [tokens](compose.md#invalidate-restored-access-tokens-and-refresh-families)
-and [sessions and codes](compose.md#invalidate-restored-browser-sessions-and-authorization-codes)
-each select a specific verifier. Neither verifier accepts the other action's
-approval. The launcher checks the signed digest against the protected restore
+The managed Compose commands for [tokens](compose.md#invalidate-restored-access-tokens-and-refresh-families),
+[sessions and codes](compose.md#invalidate-restored-browser-sessions-and-authorization-codes)
+and [personal API keys](compose.md#invalidate-restored-personal-api-keys)
+each select a verifier that accepts only that action's approval.
+The launcher checks the signed digest against the protected restore
 completion record, controls the temporary database writer and verifies the seal
 before reporting progress.
 

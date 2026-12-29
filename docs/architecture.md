@@ -245,17 +245,18 @@ application status, and platform-administrator membership for comparison with
 an independent signed decision. Even an exact match covers only the selected
 facts for that principal and application.
 
-[Token invalidation](compose.md#invalidate-restored-access-tokens-and-refresh-families)
-and [session and code invalidation](compose.md#invalidate-restored-browser-sessions-and-authorization-codes)
+[Token invalidation](compose.md#invalidate-restored-access-tokens-and-refresh-families),
+[session and code invalidation](compose.md#invalidate-restored-browser-sessions-and-authorization-codes)
+and [personal API key invalidation](compose.md#invalidate-restored-personal-api-keys)
 each require their own signed action bound to the restore completion digest.
 Each action has an external journal. It records intent before the restricted
 socket login opens and completion after the database seal is verified.
 
 Each PostgreSQL transaction commits the changes and the required audit together.
-Token revocation records one event per transition. Session revocation and code
-consumption record one aggregate event per nonempty batch. A retry selects only
-remaining rows. The API and delivery workers stay offline. Safe return to service
-remains unsupported.
+Token revocation records one event per transition. The session and code action
+and the personal key action each record one aggregate event per nonempty batch
+in separate audit tables. A retry selects only remaining rows. The API and
+delivery workers stay offline. Safe return to service remains unsupported.
 
 ## Effects outside PostgreSQL
 

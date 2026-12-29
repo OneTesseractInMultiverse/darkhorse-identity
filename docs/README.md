@@ -59,6 +59,7 @@ can still require load testing, protocol conformance, or an independent security
 - [Redis](redis.md) explains atomic attempt charging, continuity checks, and recovery waits.
 - [Limiter activation](limiter-activation.md) documents durable intent, receipts, and read-only inspection.
 - [Compose](compose.md) provides an isolated packaged deployment and backup procedure.
+- [Quarantined restoration](compose.md#backup-and-quarantined-restoration) covers inspection, scoped role review and separate approvals to invalidate restored credentials.
 - [Kubernetes](kubernetes.md) defines replicated runtime and explicit operator workloads.
 - [Configuration](configuration.md) maps feature dependencies, secret delivery, and persistent bindings.
 

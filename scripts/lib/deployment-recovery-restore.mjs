@@ -1,3 +1,4 @@
+import { invalidationScopes } from "./deployment-invalidation-scopes.mjs";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
@@ -366,10 +367,10 @@ export async function restoreQuarantinedArchive(
         throw new Error("Quarantine database identity changed during restore.");
       signal?.throwIfAborted();
       const identity = { ...admission, ...sealed };
-      // Create both empty external journals before the completion becomes
+      // Create the empty external journals before the completion becomes
       // visible. A missing journal cannot be reconstructed from the archive.
       const completion = restoreCompletionDigest(identity, observation);
-      for (const action of ["tokens", "sessions-codes"])
+      for (const action of invalidationScopes)
         await createInvalidationJournal(
           stack,
           admission.operation,

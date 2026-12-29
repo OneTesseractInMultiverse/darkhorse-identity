@@ -12,8 +12,7 @@ import {
 } from "./deployment-restore-identity.mjs";
 import { verifyRestoreRecord } from "./deployment-restore-record.mjs";
 import { openInvalidationJournal } from "./deployment-invalidation-journal.mjs";
-import { sessionBatchSql } from "./deployment-session-batch.mjs";
-import { tokenBatchSql } from "./deployment-token-batch.mjs";
+import { invalidationScope } from "./deployment-invalidation-scopes.mjs";
 
 // Never connect to the restored database as postgres. The host observes both
 // maintenance commands to completion even when its caller cancels the batch.
@@ -109,16 +108,20 @@ async function sealWriter(stack, target) {
   }
 }
 
-function hasRemaining(output) {
-  const match = /^(0|[1-9][0-9]?|100)\|(0|[1-9][0-9]?|100)\|([tf])\n$/.exec(
-    output,
-  );
-  if (!match || (match[3] === "t" && match[1] !== "100" && match[2] !== "100"))
+function hasRemaining(output, counts) {
+  const fields = output.split("|");
+  const flag = fields.pop();
+  if (
+    fields.length !== counts ||
+    !fields.every((count) => /^(0|[1-9][0-9]?|100)$/.test(count)) ||
+    (flag !== "f\n" && flag !== "t\n") ||
+    (flag === "t\n" && !fields.includes("100"))
+  )
     throw new Error();
-  return match[3] === "t";
+  return flag === "t\n";
 }
 
-async function runBatch(stack, target, approval, batchSql, signal) {
+async function runBatch(stack, target, approval, { batchSql, counts }, signal) {
   const input = batchSql(target.database, target.identity, approval);
   const now = Math.floor(Date.now() / 1000);
   if (now < approval.issued_at || now >= approval.expires_at)
@@ -128,7 +131,7 @@ async function runBatch(stack, target, approval, batchSql, signal) {
     await execute(stack, "postgres", writerSql(target, approval));
     signal?.throwIfAborted();
     const output = await execute(stack, target.database, input, signal);
-    return hasRemaining(output);
+    return hasRemaining(output, counts);
   } catch {
     // No psql diagnostics or raw output. A lost COMMIT response is ambiguous.
     throw new Error(
@@ -210,8 +213,13 @@ async function invalidate(scope, stack, files, options) {
   signal?.throwIfAborted();
   if (journal.status === "complete") return report;
   if (journal.status === "ready") await journal.start(approval.approval_sha256);
-  const batchSql = scope === "tokens" ? tokenBatchSql : sessionBatchSql;
-  const remaining = await runBatch(stack, target, approval, batchSql, signal);
+  const remaining = await runBatch(
+    stack,
+    target,
+    approval,
+    invalidationScope(scope),
+    signal,
+  );
   signal?.throwIfAborted();
   if (remaining) return { ...report, status: "pending" };
   const current = await openInvalidationJournal(
@@ -232,4 +240,8 @@ export function invalidateTokens(stack, files, options = {}) {
 
 export function invalidateSessionsAndCodes(stack, files, options = {}) {
   return invalidate("sessions-codes", stack, files, options);
+}
+
+export function invalidatePersonalKeys(stack, files, options = {}) {
+  return invalidate("personal-keys", stack, files, options);
 }

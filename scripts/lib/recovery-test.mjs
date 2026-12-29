@@ -8,8 +8,6 @@ import { compose } from "./deployment-operations.mjs";
 import { assertNoRecoveryObjects } from "./recovery-test-restore.mjs";
 import { prepareRecoveryRoleReview } from "./recovery-test-roles.mjs";
 import { prepareRecoveryInvalidation } from "./recovery-test-invalidation.mjs";
-import { qualifySessionCodes } from "./recovery-test-sessions-codes.mjs";
-import { qualifyTokens } from "./recovery-test-tokens.mjs";
 import {
   checkDamagedServingPermit,
   checkQuarantinedStarts,
@@ -452,8 +450,6 @@ export async function admitRecoveryFixture(
     inventory,
     checkReceipt,
     inspectTarget,
-    qualifyTokens,
-    qualifySessionCodes,
   });
   return {
     operation: value.operation,

@@ -161,6 +161,16 @@ the operation UUID, completion and approval digests, both counts and database
 time. It contains no session handles, authorization codes or user identifiers.
 There is no automatic deletion policy for these records.
 
+[Personal API key invalidation](compose.md#invalidate-restored-personal-api-keys)
+requires a separate signed approval. It revokes the restored credentials,
+including expired and nonexpiring keys, while retaining metadata, verifiers,
+resource grants and the original user audit history. Migration
+[0046](../crates/adapters/migrations/0046_recovery_personal_key_audit.sql)
+retains one aggregate receipt per nonempty batch with the operation UUID,
+completion and approval digests, number of keys revoked and database time.
+It stores no key or user identifiers. These receipts have no automatic
+deletion policy.
+
 Keep service quarantined until an independently trusted recovery administrator
 has reconciled current authority and invalidated restored credentials. The
 reopening design requires credential replacement and fresh authentication.

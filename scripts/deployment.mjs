@@ -7,6 +7,7 @@ import {
 } from "./lib/deployment-recovery-restore.mjs";
 import {
   invalidateTokens,
+  invalidatePersonalKeys,
   invalidateSessionsAndCodes,
 } from "./lib/deployment-token-invalidation.mjs";
 import { setupStack, loadStack } from "./lib/deployment-state.mjs";
@@ -33,6 +34,7 @@ const recoveryReports = new Map([
   ["recovery-inventory", inspectRecoveryInventory],
   ["recovery-review-roles", reviewRestoredRoles],
   ["recovery-invalidate-tokens", invalidateTokens],
+  ["recovery-invalidate-personal-keys", invalidatePersonalKeys],
   ["recovery-invalidate-sessions-codes", invalidateSessionsAndCodes],
 ]);
 
@@ -51,11 +53,8 @@ async function main() {
       );
     const selected = process.env.STACK ?? "local";
     const signal = cancellable ? interruption().signal : undefined;
-    // Lock records allow at most 32 characters. Keep both classes visible.
-    const operation =
-      mode === "recovery-invalidate-sessions-codes"
-        ? "invalidate-sessions-codes"
-        : mode;
+    // Lock records allow at most 32 characters. Preserve the full action name.
+    const operation = mode.length > 32 ? mode.slice("recovery-".length) : mode;
     await withStackOperation(selected, operation, async () => {
       const stack = await loadStack(selected);
       if (mode === "recovery-enroll") {

@@ -30,6 +30,7 @@ import {
 } from "./lib/logout-restore-fixture.mjs";
 import { requireQuarantine } from "./lib/restore-quarantine-fixture.mjs";
 import { seedRecoveryRoles } from "./lib/recovery-test-roles.mjs";
+import { recoveryPersonalKeyFixture } from "./lib/recovery-test-personal-keys.mjs";
 import { recoverySessionCodeFixture } from "./lib/recovery-test-sessions-codes.mjs";
 import { recoveryTokenFixture } from "./lib/recovery-test-tokens.mjs";
 import {
@@ -869,6 +870,7 @@ async function archive(recovery) {
   await sql(logoutRestoreFixture);
   await sql(recoveryTokenFixture);
   await sql(recoverySessionCodeFixture);
+  await sql(recoveryPersonalKeyFixture);
   await sql(restoreProbe);
   const roles = await seedRecoveryRoles(query);
   const logoutBefore = await readLogoutSnapshot(compose, stack, "darkhorse");
@@ -909,6 +911,11 @@ async function archive(recovery) {
     "relying_party_sessions",
     "token_audit",
     "recovery_invalidation_audit",
+    "recovery_personal_key_audit",
+    "personal_keys",
+    "personal_key_verifiers",
+    "personal_key_grants",
+    "personal_key_audit",
   ])
     assert.ok(inventory.stdout.includes(table), `archive table ${table}`);
   const admission = await admitRecoveryFixture(
@@ -934,10 +941,10 @@ async function archive(recovery) {
     );
   }
   await admission.invalidation.qualify(database, query, logoutBefore);
-  await roles.assertRows(database);
+  await admission.roleReview.checkAfterInvalidation(database);
   await checkReplacedRestore(stack, admission, database, query);
   console.log(
-    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import, rejection of an oversized role snapshot, restored lifecycle/audit/logout history, sealed restore inspection, read-only role review, separately approved token and session/code invalidations with rollback and retry, and same-name replacement rejection passed.",
+    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import, rejection of an oversized role snapshot, restored lifecycle/audit/logout history, sealed restore inspection, read-only role review, separately approved token, session/code and personal key invalidations with rollback and retry, and same-name replacement rejection passed.",
   );
 }
 

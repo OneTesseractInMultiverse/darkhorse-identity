@@ -63,10 +63,10 @@ if (args.includes("ps")) {
   if (scenario === "unsigned" || input.archive_sha256 !== record.archive_sha256) process.exit(1);
   fs.writeFileSync(process.env.ARCHIVE, "overwritten after verification");
   console.log(JSON.stringify({schema_version: 1, ok: true, data: {verified: true}}));
-} else if (args.includes("verify-invalidation") || args.includes("verify-session-invalidation")) {
+} else if (args.includes("verify-invalidation") || args.includes("verify-session-invalidation") || args.includes("verify-personal-key-invalidation")) {
   const input=JSON.parse(fs.readFileSync(0));
   const {action,...approval}=JSON.parse(input.approval);
-  log({step:"approval", sessions:args.includes("verify-session-invalidation")});
+  log({step:"approval", sessions:args.includes("verify-session-invalidation"), keys:args.includes("verify-personal-key-invalidation")});
   if(process.env.WIDEN)approval.expires_at+=60;
   const approval_sha256=crypto.createHash("sha256").update(input.approval).digest("hex");
   console.log(JSON.stringify({schema_version:1,ok:true,data:{verified:true,...approval,approval_sha256}}));
@@ -105,11 +105,12 @@ if (args.includes("ps")) {
   } else if (args.includes("-qAt") && role === db) {
     const input = fs.readFileSync(0, "utf8");
     const sessions=input.includes("INSERT INTO public.recovery_invalidation_audit");
-    if(sessions || input.includes("INSERT INTO public.token_audit")) {
-      log({step:"batch",args,sessions});
+    const keys=input.includes("INSERT INTO public.recovery_personal_key_audit");
+    if(keys || sessions || input.includes("INSERT INTO public.token_audit")) {
+      log({step:"batch",args,sessions,keys});
       if(!fs.existsSync(process.env.OPEN))process.exit(1);
       if(process.env.DENIED){console.error("private rows");process.exit(3);}
-      console.log(process.env.BATCH??"1|3|f");
+      console.log(process.env.BATCH??(keys?"1|f":"1|3|f"));
       process.exit(0);
     }
     if (input.includes("FROM ONLY public.access_tokens LIMIT 10000")) {
@@ -542,14 +543,14 @@ async function invalidation(t) {
   const invalidationApproval = join(f.dir, "approval");
   const invalidationSignature = join(f.dir, "signed");
   await writeFile(invalidationSignature, Buffer.alloc(64, 3));
-  async function run(changes = {}, sessions = false) {
+  async function run(changes = {}, method = "invalidateTokens") {
     await writeFile(
       invalidationApproval,
       JSON.stringify({ ...approval, ...changes }) + "\n",
     );
-    const { invalidateTokens, invalidateSessionsAndCodes } =
+    const operations =
       await import("../../lib/deployment-token-invalidation.mjs");
-    const invalidate = sessions ? invalidateSessionsAndCodes : invalidateTokens;
+    const invalidate = operations[method];
     return invalidate(f.stack, {
       ...f.paths,
       invalidationApproval,
@@ -561,8 +562,18 @@ async function invalidation(t) {
       .map((c) => c.step)
       .filter((s) => ["activate", "batch", "seal"].includes(s));
   const runSessions = (changes = {}) =>
-    run({ action: sessionAction, ...changes }, true);
-  return { ...f, env: f.stack.env, run, runSessions, events, approval };
+    run({ action: sessionAction, ...changes }, "invalidateSessionsAndCodes");
+  const runKeys = (changes = {}) =>
+    run({ action: keyAction, ...changes }, "invalidatePersonalKeys");
+  return {
+    ...f,
+    env: f.stack.env,
+    run,
+    runSessions,
+    runKeys,
+    events,
+    approval,
+  };
 }
 
 test("invalidation requires fresh proof for this completion before opening any writer", async (t) => {
@@ -830,4 +841,102 @@ test("session and code command names both actions and rejects positional proof",
     result.stderr,
     /Select the stack and recovery input files via the environment/,
   );
+});
+
+const keyAction = "darkhorse.recovery.invalidate-personal-keys.v1";
+
+test("personal key authorization rejects other approvals and cannot approve any other action", async (t) => {
+  const f = await invalidation(t);
+  for (const action of [f.approval.action, sessionAction])
+    await assert.rejects(f.runKeys({ action }), /approval/i);
+  for (const run of [f.run, f.runSessions])
+    await assert.rejects(run({ action: keyAction }), /approval/i);
+  for (const changes of [
+    { completion_sha256: "ab".repeat(32) },
+    { issuer: "https://other.example" },
+    { expires_at: 1 },
+    { expires_at: f.approval.issued_at + 86401 },
+  ])
+    await assert.rejects(f.runKeys(changes), /approval/i);
+  f.env.WIDEN = "1";
+  await assert.rejects(f.runKeys(), /approval/i);
+  assert.deepEqual(await f.events(), []);
+});
+
+test("personal keys have an independent restart cursor and require verified proof even after completion", async (t) => {
+  const f = await invalidation(t);
+  const receipt = {
+    schema_version: 1,
+    operation,
+    completion_sha256: f.approval.completion_sha256,
+    status: "pending",
+    action: keyAction,
+  };
+  f.env.BATCH = "100|t";
+  assert.deepEqual(await f.runKeys(), receipt);
+  for (const batch of ["private data", "2|t", "0|100|f", "101|f"]) {
+    f.env.BATCH = batch;
+    await assert.rejects(f.runKeys(), /batch.*unconfirmed/i);
+  }
+  delete f.env.BATCH;
+  const complete = { ...receipt, status: "complete" };
+  assert.deepEqual(
+    await f.runKeys({ issued_at: f.approval.issued_at + 1 }),
+    complete,
+  );
+  assert.deepEqual(await f.runKeys(), complete);
+  await assert.rejects(f.runKeys({ expires_at: 1 }), /approval/i);
+  assert.deepEqual(
+    await f.events(),
+    Array(6).fill(["activate", "batch", "seal"]).flat(),
+  );
+  const calls = await f.calls();
+  assert.equal(calls.filter((c) => c.step === "approval" && c.keys).length, 8);
+  for (const batch of calls.filter((c) => c.step === "batch")) {
+    assert.ok(batch.keys && !batch.sessions);
+    assert.ok(batch.args.includes("65534:65534"));
+    assert.equal(batch.args[batch.args.indexOf("-d") + 1], database);
+    assert.equal(batch.args[batch.args.indexOf("-U") + 1], database);
+  }
+  assert.equal((await f.run()).status, "complete");
+  assert.equal((await f.runSessions()).status, "complete");
+  assert.equal((await f.events()).length, 24);
+});
+
+test("personal key recovery denies missing or substituted journals", async (t) => {
+  const f = await invalidation(t);
+  await f.runSessions();
+  const names = await readdir(f.dir);
+  const journal = (prefix) =>
+    join(
+      f.dir,
+      names.find((n) => n.startsWith(prefix)),
+    );
+  assert.ok(names.some((n) => n.startsWith("personal-key-invalidation-")));
+  const keys = journal("personal-key-invalidation-");
+  await rm(keys, { recursive: true });
+  await assert.rejects(f.runKeys(), /journal/i);
+  await rename(journal("session-code-invalidation-"), keys);
+  await assert.rejects(f.runKeys(), /journal/i);
+  assert.deepEqual(await f.events(), ["activate", "batch", "seal"]);
+});
+
+test("personal key interrupted login must be resealed before the next authorized write", async (t) => {
+  const f = await invalidation(t);
+  f.env.NO_SEAL = "1";
+  await assert.rejects(f.runKeys(), /seal/i);
+  delete f.env.NO_SEAL;
+  await assert.rejects(f.inspect());
+  await assert.rejects(f.run(), /journal/i);
+  await assert.rejects(f.runSessions(), /journal/i);
+  await assert.rejects(f.runKeys({ expires_at: 1 }), /approval/i);
+  assert.deepEqual(await f.events(), ["activate", "batch", "seal"]);
+  assert.equal((await f.runKeys()).status, "complete");
+  assert.deepEqual((await f.events()).slice(3), [
+    "seal",
+    "activate",
+    "batch",
+    "seal",
+  ]);
+  assert.equal(await f.inspect(), database);
 });

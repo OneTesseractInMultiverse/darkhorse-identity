@@ -1,3 +1,4 @@
+import { invalidationScope } from "./deployment-invalidation-scopes.mjs";
 import { createHash, createPublicKey, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { link, lstat, open, readdir, unlink } from "node:fs/promises";
@@ -413,7 +414,7 @@ export async function verifyInvalidationApproval(
   const bytes = await smallFile(invalidationApproval, 12288);
   const signature = await smallFile(invalidationSignature, 64);
   const denied = new Error("Invalidation approval denied.");
-  if (scope !== "tokens" && scope !== "sessions-codes") throw denied;
+  const { verifier } = invalidationScope(scope);
   if (signature.length !== 64) throw denied;
   let approval, signed;
   try {
@@ -432,12 +433,7 @@ export async function verifyInvalidationApproval(
     signature: signature.toString("base64"),
   });
   if (Buffer.byteLength(input) > 16384) throw denied;
-  const data = await nativeVerification(
-    stack,
-    scope === "tokens" ? "verify-invalidation" : "verify-session-invalidation",
-    input,
-    options,
-  );
+  const data = await nativeVerification(stack, verifier, input, options);
   if (data?.verified !== true || Object.keys(data).length !== 9) throw denied;
   for (const field of [
     "deployment",

@@ -286,6 +286,9 @@ pub(in crate::operator) fn spanish(english: &str) -> Option<&'static str> {
         "Verify the signed approval without invalidating browser sessions or authorization codes." => {
             "Verificar la aprobación firmada sin invalidar sesiones del navegador ni códigos de autorización."
         }
+        "Verify the signed approval without invalidating personal API keys." => {
+            "Verificar la aprobación firmada sin invalidar claves de API personales."
+        }
         "Recovery control denies startup." => "El control de recuperación impide el inicio.",
         "Recovery request denied." => "Solicitud de recuperación denegada.",
         "Recovery outcome uncertain." => "El resultado de la recuperación es incierto.",

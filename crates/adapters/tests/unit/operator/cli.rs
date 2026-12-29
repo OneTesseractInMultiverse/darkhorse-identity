@@ -965,9 +965,11 @@ fn recovery_verify_invalidation_checks_only_a_detached_approval() {
         panic!("expected recovery help");
     };
     let sessions = "verify-session-invalidation";
+    let keys = "verify-personal-key-invalidation";
     for (name, scope) in [
         ("verify-invalidation", InvalidationScope::Tokens),
         (sessions, InvalidationScope::SessionsAndCodes),
+        (keys, InvalidationScope::PersonalKeys),
     ] {
         assert!(!help.contains(name));
         let check = run(&["operator", "recovery", name, "--output", "json"]);
@@ -990,4 +992,10 @@ fn recovery_verify_invalidation_checks_only_a_detached_approval() {
         panic!("expected session verification help");
     };
     assert!(help.contains("sesiones") && help.contains("autorización"));
+    let Plan::Display(help) =
+        parse(&["--locale", "es", "operator", "recovery", keys, "--help"]).unwrap()
+    else {
+        panic!("expected personal key verification help");
+    };
+    assert!(help.contains("claves de API personales"));
 }

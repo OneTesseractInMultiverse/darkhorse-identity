@@ -78,7 +78,7 @@ expand an existing token's claim ceiling.
 | [Redis computation cache](redis.md)                      | Partial     | Optional authenticated, revision-bound policy projections for OAuth resource introspection. Disabled by default                                                    | Operational metrics and matched comparisons with local caching and bypass                  |
 | [Retention](identity-retention.md)                       | Partial     | Bounded cleanup of expired authorization requests, terminal codes, legacy access tokens, refresh families and disposable logout work                               | Session, audit, consent and relying-party history policies                                 |
 | [Compose](compose.md)                                    | Implemented | Local HTTPS topology, private services, isolated database roles, account and catalog launchers, quiesced backup                                                    | Certificate lifecycle, upgrades and production topology                                    |
-| [Restore](compose.md#backup-and-quarantined-restoration) | Partial     | Signed quarantine admission, isolated import, bounded inventory, scoped role comparison and separately approved session, code and token invalidation               | Credential replacement, wider reconciliation, queued deliveries and safe return to service |
+| [Restore](compose.md#backup-and-quarantined-restoration) | Partial     | Signed quarantine, isolated import, bounded inventory, scoped role review and separate approvals to invalidate sessions, codes, tokens and personal keys           | Credential replacement, wider reconciliation, queued deliveries and safe return to service |
 | [Kubernetes](kubernetes.md)                              | Implemented | Explicit namespace and context, two-replica fixtures, network policies, operator and migrator Jobs, account and catalog launchers                                  | Multi-host failures and production network and storage qualification                       |
 
 Runtime database credentials retain broad application write privileges. The
@@ -93,9 +93,10 @@ require a `v1` approval. New restores include a [bounded inventory](compose.md#i
 of 44 tables even when no principal or application was selected. It counts
 retained rows, including revoked credentials, up to a lower bound of 10,000
 per table. Neither report evaluates effective access, changes a grant or
-authorizes reopening. Operators can run two independently approved actions in
-either order. One revokes [access tokens and refresh families](compose.md#invalidate-restored-access-tokens-and-refresh-families).
-The other [revokes browser sessions and consumes authorization codes](compose.md#invalidate-restored-browser-sessions-and-authorization-codes).
+authorizes reopening. Operators can run three independently approved actions
+one at a time in any order. They can [revoke access tokens and refresh families](compose.md#invalidate-restored-access-tokens-and-refresh-families),
+[revoke browser sessions and consume authorization codes](compose.md#invalidate-restored-browser-sessions-and-authorization-codes)
+and [revoke personal API keys](compose.md#invalidate-restored-personal-api-keys).
 Authorization requests remain unchanged. The API and delivery workers stay offline.
 
 ## Schema inventory
@@ -107,7 +108,7 @@ writers stopped. When adding a migration, update the table and run
 
 <!-- migration-inventory -->
 
-| [45 versions](../crates/adapters/migrations) | Introduced state                                                                      |
+| [46 versions](../crates/adapters/migrations) | Introduced state                                                                      |
 | -------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `0001`–`0004`                                | Directory, administrator eligibility, limiter authority, browser sessions             |
 | `0005`–`0008`                                | Registration, signing keys, authorization requests, code exchange                     |
@@ -137,6 +138,7 @@ writers stopped. When adding a migration, update the table and run
 | `0043`                                       | Account-wide logout intents and session lookup by principal and epoch                 |
 | `0044`                                       | Password-revocation events, credential logout intents and session lookup index        |
 | `0045`                                       | Aggregate audit for restored browser session and authorization code invalidation      |
+| `0046`                                       | Aggregate audit for restored personal API key invalidation                            |
 
 A migration's existence does not certify an upgrade for every data volume or
 mixed-version deployment. Each operational guide states its transition requirements.

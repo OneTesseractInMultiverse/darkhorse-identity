@@ -141,7 +141,7 @@ GRANT CONNECT ON DATABASE darkhorse_authority TO darkhorse_runtime,darkhorse_own
     ).stdout,
   ).data;
   assert.equal(absent.recorded_outcome, "absent");
-  assert.equal(inspected.steps.length, 45);
+  assert.equal(inspected.steps.length, 46);
   assert.ok(
     inspected.steps.every(
       (v) => v.completed_ms !== null && !v.already_applied && v.current_matches,
@@ -206,6 +206,9 @@ GRANT UPDATE(event) ON security_audit TO darkhorse_runtime;
 GRANT EXECUTE ON FUNCTION future_operator_function() TO PUBLIC;
 GRANT USAGE ON SCHEMA darkhorse_migration_v1 TO PUBLIC,darkhorse_runtime,darkhorse_operator;
 GRANT SELECT ON darkhorse_migration_v1.intents TO PUBLIC,darkhorse_runtime,darkhorse_operator;
+GRANT SELECT ON recovery_personal_key_audit TO PUBLIC;
+GRANT UPDATE(personal_keys) ON recovery_personal_key_audit TO darkhorse_runtime;
+GRANT ALL ON SEQUENCE recovery_personal_key_audit_id_seq TO darkhorse_operator;
 `,
   );
   // Remove old, PUBLIC, column and accidental privileges without automatically
@@ -216,10 +219,11 @@ GRANT SELECT ON darkhorse_migration_v1.intents TO PUBLIC,darkhorse_runtime,darkh
     for (const role of ["darkhorse_runtime", "darkhorse_operator"]) {
       const access = await sql(
         role,
-        `SELECT
-        has_table_privilege('recovery_invalidation_audit','SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
-        OR has_any_column_privilege('recovery_invalidation_audit','SELECT,INSERT,UPDATE')
-        OR has_sequence_privilege('recovery_invalidation_audit_id_seq','USAGE,SELECT,UPDATE')`,
+        `SELECT bool_or(
+          has_table_privilege(name,'SELECT,INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')
+          OR has_any_column_privilege(name,'SELECT,INSERT,UPDATE,REFERENCES')
+          OR has_sequence_privilege(name || '_id_seq','USAGE,SELECT,UPDATE'))
+        FROM (VALUES ('recovery_invalidation_audit'), ('recovery_personal_key_audit')) AS audits(name)`,
       );
       assert.equal(access.stdout.trim(), "f");
       assert.notEqual(
@@ -387,7 +391,7 @@ async function verifyRecoveryAudit(sql) {
     `
 BEGIN;
 DO $probe$
-DECLARE receipt bigint;
+DECLARE receipt bigint; invalid_count smallint;
 BEGIN
   INSERT INTO recovery_invalidation_audit
     (operation, completion_sha256, approval_sha256, sessions, codes, occurred_ms)
@@ -407,6 +411,27 @@ BEGIN
     VALUES (gen_random_uuid(), sha256('completion'), sha256('approval'), 0, 0, 1);
     RAISE EXCEPTION 'empty recovery receipt';
   EXCEPTION WHEN check_violation THEN NULL; END;
+
+  INSERT INTO recovery_personal_key_audit
+    (operation, completion_sha256, approval_sha256, personal_keys, occurred_ms)
+  VALUES (gen_random_uuid(), sha256('completion'), sha256('approval'), 100, 1)
+  RETURNING id INTO STRICT receipt;
+  BEGIN
+    UPDATE recovery_personal_key_audit SET personal_keys = 1 WHERE id = receipt;
+    RAISE EXCEPTION 'editable recovery personal key receipt';
+  EXCEPTION WHEN check_violation THEN NULL; END;
+  BEGIN
+    DELETE FROM recovery_personal_key_audit WHERE id = receipt;
+    RAISE EXCEPTION 'deletable recovery personal key receipt';
+  EXCEPTION WHEN check_violation THEN NULL; END;
+  FOREACH invalid_count IN ARRAY ARRAY[0, 101] LOOP
+    BEGIN
+      INSERT INTO recovery_personal_key_audit
+        (operation, completion_sha256, approval_sha256, personal_keys, occurred_ms)
+      VALUES (gen_random_uuid(), sha256('completion'), sha256('approval'), invalid_count, 1);
+      RAISE EXCEPTION 'invalid recovery personal key count %', invalid_count;
+    EXCEPTION WHEN check_violation THEN NULL; END;
+  END LOOP;
 END $probe$;
 ROLLBACK;
 `,

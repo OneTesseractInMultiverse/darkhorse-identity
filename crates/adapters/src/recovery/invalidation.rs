@@ -12,6 +12,7 @@ use std::{env, io::Read, path::Path, time::UNIX_EPOCH};
 pub enum InvalidationScope {
     Tokens,
     SessionsAndCodes,
+    PersonalKeys,
 }
 
 impl InvalidationScope {
@@ -19,6 +20,7 @@ impl InvalidationScope {
         match self {
             Self::Tokens => "darkhorse.recovery.invalidate-tokens.v1",
             Self::SessionsAndCodes => "darkhorse.recovery.invalidate-sessions-codes.v1",
+            Self::PersonalKeys => "darkhorse.recovery.invalidate-personal-keys.v1",
         }
     }
 }

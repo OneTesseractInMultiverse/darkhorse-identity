@@ -1,3 +1,4 @@
+import { recoveryAuditSql } from "./deployment-invalidation-audit.mjs";
 import {
   grantChecks,
   immutableAudit,
@@ -128,48 +129,12 @@ SELECT changed AS ${count} FROM counts WHERE changed = selected
 \\gset`;
 }
 
-const uuidV4 =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-
-function audit(database, approval) {
-  const { operation, completion_sha256, approval_sha256 } = approval ?? {};
-  if (
-    typeof operation !== "string" ||
-    !uuidV4.test(operation) ||
-    database !== "dh_recovery_" + operation.replaceAll("-", "") ||
-    ![completion_sha256, approval_sha256].every(
-      (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value),
-    )
-  )
-    throw new Error("Invalid session invalidation audit binding.");
-
-  // An empty retry must leave no audit row. Compare the returned rows in
-  // both directions so a skipped, duplicated or altered entry aborts the batch.
-  return `WITH expected(operation, completion_sha256, approval_sha256, sessions, codes, occurred_ms) AS (
-  SELECT '${operation}'::pg_catalog.uuid,
-         pg_catalog.decode('${completion_sha256}', 'hex'),
-         pg_catalog.decode('${approval_sha256}', 'hex'),
-         :sessions::pg_catalog.int2, :codes::pg_catalog.int2, :occurred_ms::pg_catalog.int8
-  WHERE :sessions + :codes > 0
-), logged AS (
-  INSERT INTO public.recovery_invalidation_audit (operation, completion_sha256, approval_sha256, sessions, codes, occurred_ms)
-  SELECT * FROM expected
-  RETURNING operation, completion_sha256, approval_sha256, sessions, codes, occurred_ms
-)
-SELECT 1 AS audited
-WHERE NOT EXISTS (
-  (TABLE expected EXCEPT ALL TABLE logged)
-  UNION ALL (TABLE logged EXCEPT ALL TABLE expected)
-)
-\\gset`;
-}
-
 export function sessionBatchSql(database, identity, approval) {
   return invalidationSql(database, identity, approval, {
     catalog,
     changes: `${batch("browser_sessions", "revoked", "sessions")}
 ${batch("authorization_codes", "consumed", "codes")}
-${audit(database, approval)}`,
+${recoveryAuditSql(database, approval, "sessions-codes")}`,
     result: `SELECT pg_catalog.format('%s|%s|%s', :sessions, :codes,
   EXISTS (SELECT FROM ONLY public.browser_sessions WHERE NOT revoked) OR
   EXISTS (SELECT FROM ONLY public.authorization_codes WHERE NOT consumed)) AS result`,

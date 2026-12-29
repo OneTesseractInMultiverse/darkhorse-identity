@@ -9,6 +9,7 @@ use std::time::UNIX_EPOCH;
 
 const ACTION: &str = "darkhorse.recovery.invalidate-tokens.v1";
 const SESSION_ACTION: &str = "darkhorse.recovery.invalidate-sessions-codes.v1";
+const PERSONAL_KEY_ACTION: &str = "darkhorse.recovery.invalidate-personal-keys.v1";
 const COMPLETION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn approval() -> Value {
@@ -73,6 +74,69 @@ fn session_invalidation_requires_a_separate_signature_for_the_same_restore() {
         check_sessions(&envelope(&signed.to_string(), &f.key)),
         Err(REQUEST_DENIED)
     );
+    f.verify(&admission).unwrap();
+    assert!(f.serving().is_err());
+}
+
+#[test]
+fn personal_key_invalidation_requires_its_own_current_approval_for_the_same_restore() {
+    use crate::operator::{
+        cli::{Plan, invocation},
+        command::Command,
+    };
+
+    let Plan::Run(verification) = invocation(&[
+        "operator".into(),
+        "recovery".into(),
+        "verify-personal-key-invalidation".into(),
+    ])
+    .unwrap() else {
+        panic!("expected an executable command");
+    };
+    let Command::RecoveryVerifyInvalidation(keys) = verification.command else {
+        panic!("expected an invalidation verifier");
+    };
+    let f = Fixture::new();
+    let check_keys =
+        |wire: &Value| verify_at(&f.control, ISSUER, keys, wire.to_string().as_bytes());
+    let mut signed = approval();
+    signed["action"] = json!(PERSONAL_KEY_ACTION);
+    let text = format!("{signed}\n");
+    let wire = envelope(&text, &f.key);
+    assert_eq!(check_keys(&wire), Err(REQUEST_DENIED));
+    let admission = f.envelope(&request().to_string());
+    f.begin(&admission).unwrap();
+    assert_eq!(check_keys(&wire).unwrap(), expected_record(&signed, &text));
+
+    for (scope, action) in [(Tokens, ACTION), (SessionsAndCodes, SESSION_ACTION)] {
+        let mut other = signed.clone();
+        other["action"] = json!(action);
+        let proof = envelope(&format!("{other}\n"), &f.key);
+        assert_eq!(check_keys(&proof), Err(REQUEST_DENIED));
+        assert_eq!(
+            verify_at(&f.control, ISSUER, scope, wire.to_string().as_bytes()),
+            Err(REQUEST_DENIED)
+        );
+        let mut forged = wire.clone();
+        forged["signature"] = proof["signature"].clone();
+        assert_eq!(check_keys(&forged), Err(REQUEST_DENIED));
+    }
+    let now = UNIX_EPOCH.elapsed().unwrap().as_secs();
+    for (field, value) in [
+        ("operation", json!(DEPLOYMENT)),
+        ("archive_sha256", json!(COMPLETION)),
+        ("issued_at", json!(now + 600)),
+        ("expires_at", json!(now)),
+        ("expires_at", json!(now + 86_401)),
+    ] {
+        let mut changed = signed.clone();
+        changed[field] = value;
+        assert_eq!(
+            check_keys(&envelope(&changed.to_string(), &f.key)),
+            Err(REQUEST_DENIED),
+            "{field}"
+        );
+    }
     f.verify(&admission).unwrap();
     assert!(f.serving().is_err());
 }

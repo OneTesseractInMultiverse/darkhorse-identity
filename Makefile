@@ -532,7 +532,10 @@ stack-recovery-restore: ## Compose: restore the admitted archive into a new quar
 	@$(NODE) scripts/deployment.mjs recovery-restore
 stack-recovery-inspect: ## Compose: verify a sealed restore with its original RECOVERY_REQUEST and RECOVERY_SIGNATURE
 	@$(NODE) scripts/deployment.mjs recovery-inspect
-.PHONY: stack-recovery-inventory stack-recovery-review-roles stack-recovery-invalidate-tokens stack-recovery-invalidate-sessions-codes
+.PHONY: stack-recovery-inventory stack-recovery-review-roles stack-recovery-invalidate-tokens stack-recovery-invalidate-sessions-codes stack-recovery-invalidate-personal-keys
+stack-recovery-invalidate-personal-keys: ## Compose: revoke quarantined personal API keys with separate signed approval
+	@$(NODE) scripts/deployment.mjs recovery-invalidate-personal-keys
+
 stack-recovery-invalidate-sessions-codes: ## Compose: invalidate quarantined browser sessions and authorization codes with separate signed approval
 	@$(NODE) scripts/deployment.mjs recovery-invalidate-sessions-codes
 

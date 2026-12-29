@@ -341,8 +341,9 @@ credentials still work or whether any queued delivery is safe to send.
 New restores write version 4 records. Capture requires the supported table
 and primary-key layout, including the logout tables through migration 0044.
 The inventory excludes audit tables. Successful capture alone cannot establish
-that an archive includes the [0045 audit table](../crates/adapters/migrations/0045_recovery_invalidation_audit.sql)
-required for [session and code invalidation](#invalidate-restored-browser-sessions-and-authorization-codes).
+that an archive includes the audit tables required for
+[session and code invalidation](#invalidate-restored-browser-sessions-and-authorization-codes)
+(`0045`) or [personal API key invalidation](#invalidate-restored-personal-api-keys) (`0046`).
 An older or incompatible archive can finish importing and still fail capture.
 A failure leaves the target quarantined without a completion record. Retain
 the target and the original proof for investigation. Existing version 1–3
@@ -445,9 +446,10 @@ and leaves the API and delivery workers offline.
 
 ### Invalidate restored access tokens and refresh families
 
-This action and [session and code invalidation](#invalidate-restored-browser-sessions-and-authorization-codes)
-can run in either order. Run one command at a time. Each requires its own
-signed approval and records its own progress.
+Run the token, [session and code](#invalidate-restored-browser-sessions-and-authorization-codes)
+and [personal API key](#invalidate-restored-personal-api-keys) actions one at
+a time in any order. Each requires its own signed approval and records its
+own progress.
 
 Keep the API and workers stopped. This operation irreversibly revokes every
 unrevoked opaque access token and refresh family in the **quarantine database**,
@@ -560,7 +562,7 @@ the existing evidence. Never create missing markers or patch a sealed target.
    issuance, excludes expiry and lasts at most 24 hours.
 3. Sign the exact UTF-8 bytes offline with the enrolled Ed25519 private key.
    Deliver the file and the raw 64-byte detached signature over the trusted
-   recovery channel. A token approval cannot authorize this action or vice versa.
+   recovery channel. Each approval authorizes only its named action.
 
 ```json
 {
@@ -601,8 +603,8 @@ reporting a result.
 Check the JSON result's `action`, `operation` and `completion_sha256` against
 the signed approval. If `status` is `pending`, repeat the same command with a
 current approval. If `status` is `complete`, retain the receipt for these two
-classes. The [token action](#invalidate-restored-access-tokens-and-refresh-families)
-has its own receipt. Preserve the private stack journal
+classes. The token and personal key actions have separate receipts.
+Preserve the private stack journal
 `session-code-invalidation-<operation>-<completion_sha256>`, its
 `sessions-started-<approval_sha256>` directory and the nested
 `sessions-complete-<approval_sha256>` directory once present. The two marker
@@ -615,15 +617,99 @@ Renew an expired approval for the same restore. A retry skips rows already
 changed and adds no audit entry when no work remains. Keep the deployment
 offline if the seal or journal cannot be verified.
 
+### Invalidate restored personal API keys
+
+Keep the API and delivery workers offline. This action irreversibly revokes
+all remaining personal API keys in the **quarantine database**, including
+expired keys and keys issued without an expiry. It leaves the source database
+and archive untouched. It neither issues replacements nor restores service.
+
+Use a fresh managed restore of a trusted, matching Percona PostgreSQL 18 archive
+that includes [migration 0046](../crates/adapters/migrations/0046_recovery_personal_key_audit.sql).
+Restore creates a private journal for this action before publishing the
+completion record. If the journal or audit table is missing, preserve the
+target and evidence for review. Never create markers by hand or modify a
+sealed restore.
+
+1. Run [inventory inspection](#inspect-the-recovery-inventory). Match the
+   operation and archive digest to the signed quarantine request. Retain the
+   completion digest independently. Inventory and any scoped role snapshot
+   continue to describe the original import.
+2. Ask the enrolled recovery administrator to approve personal key revocation
+   in a new JSON file with exactly the fields below. Use the deployment,
+   issuer, operation and archive digest from the verified request and the
+   completion digest from inspection. Replace the example times with current
+   integer Unix seconds. The validity window includes issuance, excludes
+   expiry and lasts at most 24 hours.
+3. Sign the exact UTF-8 bytes offline with the enrolled Ed25519 private key.
+   Transfer the file and its detached raw 64-byte signature over the trusted
+   recovery channel. Token and session approvals cannot authorize this action.
+
+```json
+{
+  "action": "darkhorse.recovery.invalidate-personal-keys.v1",
+  "deployment": "<deployment UUID>",
+  "issuer": "https://identity.example.org",
+  "operation": "<operation UUID>",
+  "archive_sha256": "<64 lowercase hex characters>",
+  "completion_sha256": "<64 lowercase hex characters>",
+  "issued_at": 1800000000,
+  "expires_at": 1800003600
+}
+```
+
+Run one batch with the original quarantine proof and the new approval.
+
+```sh
+make --silent stack-recovery-invalidate-personal-keys STACK=trial \
+  RECOVERY_REQUEST=/trusted/recovery/request.json \
+  RECOVERY_SIGNATURE=/trusted/recovery/request.sig \
+  RECOVERY_INVALIDATION_APPROVAL=/trusted/recovery/personal-keys.json \
+  RECOVERY_INVALIDATION_SIGNATURE=/trusted/recovery/personal-keys.sig
+```
+
+The launcher checks the receipt, restore identity and signed approval under
+the stack lock. It uses the same temporary restricted login, database clock
+checks and final seal verification as [token invalidation](#invalidate-restored-access-tokens-and-refresh-families).
+The transaction rejects inconsistent credential and key records or an open
+invitation that names a personal key as its issuer credential. Investigate
+these conditions offline.
+
+Under the security-state lock, one batch sets `credentials.revoked` on up to
+100 unrevoked credentials of kind `personal_key`. Checking the restored data
+can require scanning more rows. Each nonempty batch advances the shared policy
+revision once through the existing credential trigger. The same transaction
+must append and verify one `recovery_personal_key_audit` row containing the
+operation UUID, completion and approval digests, count and database time.
+Audit failure rolls back the revocations and revision change. Key metadata,
+verifiers, grants and user audit history remain intact. Passwords, sessions,
+tokens, invitations and delivery queues remain unchanged.
+
+Check the JSON report's `action`, `operation` and `completion_sha256` against
+the approval. If `status` is `pending`, repeat the command with a current
+approval for the same restore. If `status` is `complete`, retain the receipt
+for personal keys only.
+
+Preserve the stack journal `personal-key-invalidation-<operation>-<completion_sha256>`,
+its `keys-started-<approval_sha256>` directory and the nested
+`keys-complete-<approval_sha256>` directory once present. The digests can
+differ if the administrator renews the approval.
+
+After interruption or a lost reply, check the stack lock and active processes
+before retrying this action. A batch may have committed. A retry skips revoked
+keys. An empty batch adds no audit row and leaves the policy revision unchanged.
+An interrupted writer requires the expected grants, a pending journal and
+valid proof. Keep service closed if the seal or journal cannot be verified.
+
 ### Returning to service
 
-**Restored databases must remain quarantined even after both invalidation actions complete.** A backup can predate a disabled account, a revoked client secret or a removed role. Restoring intact rows alone cannot establish who should have access today. Keep the original backup and its audit history intact.
+**Restored databases must remain quarantined even after all three invalidation actions complete.** A backup can predate a disabled account, a revoked client secret or a removed role. Restoring intact rows alone cannot establish who should have access today. Keep the original backup and its audit history intact.
 
 Darkhorse’s recovery design requires forced reauthentication and credential replacement. Reopening a deployment will require the following steps.
 
 1. Use the enrolled independent recovery authority to enter quarantine before importing the archive. Keep the API, operator workflows and outbound notification workers offline during reconciliation.
 2. Reconcile account status, administrator eligibility, application and resource ownership, grants, callback URLs and logout destinations against independent current records. Keep unverified accounts and integrations disabled.
-3. Complete both invalidation actions. Separately invalidate restored authorization requests, personal API keys, password verifiers, client and resource secrets, and outstanding invitations or recovery links. Re-enroll verified users and integrations with fresh credentials. Coordinate session invalidation with relying parties that maintain their own cookies.
+3. Complete all three invalidation actions. Separately invalidate restored authorization requests, password verifiers, client and resource secrets, and outstanding invitations or recovery links. Re-enroll verified users and integrations with fresh credentials. Coordinate session invalidation with relying parties that maintain their own cookies.
 4. Reconcile signing keys and their publication windows, rotate affected deployment credentials, and re-establish the limiter with its full recovery wait. Verify external objects and review queued notifications against current destinations before enabling delivery.
 5. Prove that a crash or retry at each stage leaves service closed, that pre-recovery credentials are denied, and that newly approved credentials receive only reconciled access. Record the recovery decision and its evidence outside the restored snapshot.
 

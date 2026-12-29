@@ -66,6 +66,9 @@ fn operator(value: Operator) -> Result<Command, Failure> {
         Operator::Recovery(Recovery::VerifySessionInvalidation) => {
             Command::RecoveryVerifyInvalidation(InvalidationScope::SessionsAndCodes)
         }
+        Operator::Recovery(Recovery::VerifyPersonalKeyInvalidation) => {
+            Command::RecoveryVerifyInvalidation(InvalidationScope::PersonalKeys)
+        }
         Operator::Resource(ResourceCatalog::List { application, query }) => catalog(
             darkhorse_domain::operator_catalog::Target::Resources(application),
             query,
