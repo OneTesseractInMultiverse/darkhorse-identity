@@ -84,6 +84,9 @@ pub(super) enum Recovery {
     /// Verify the signed approval without invalidating any tokens.
     #[command(hide = true)]
     VerifyInvalidation,
+    /// Verify the signed approval without invalidating browser sessions or authorization codes.
+    #[command(hide = true)]
+    VerifySessionInvalidation,
 }
 
 #[derive(Args)]

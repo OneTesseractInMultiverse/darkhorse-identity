@@ -30,6 +30,7 @@ import {
 } from "./lib/logout-restore-fixture.mjs";
 import { requireQuarantine } from "./lib/restore-quarantine-fixture.mjs";
 import { seedRecoveryRoles } from "./lib/recovery-test-roles.mjs";
+import { recoverySessionCodeFixture } from "./lib/recovery-test-sessions-codes.mjs";
 import { recoveryTokenFixture } from "./lib/recovery-test-tokens.mjs";
 import {
   checkReplacedRestore,
@@ -867,6 +868,7 @@ async function archive(recovery) {
   await stopped(stack);
   await sql(logoutRestoreFixture);
   await sql(recoveryTokenFixture);
+  await sql(recoverySessionCodeFixture);
   await sql(restoreProbe);
   const roles = await seedRecoveryRoles(query);
   const logoutBefore = await readLogoutSnapshot(compose, stack, "darkhorse");
@@ -906,6 +908,7 @@ async function archive(recovery) {
     "consent_audit",
     "relying_party_sessions",
     "token_audit",
+    "recovery_invalidation_audit",
   ])
     assert.ok(inventory.stdout.includes(table), `archive table ${table}`);
   const admission = await admitRecoveryFixture(
@@ -934,7 +937,7 @@ async function archive(recovery) {
   await roles.assertRows(database);
   await checkReplacedRestore(stack, admission, database, query);
   console.log(
-    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import, rejection of an oversized role snapshot, restored lifecycle/audit/logout history, sealed restore inspection, read-only role review, signed token invalidation with rollback and retry, and same-name replacement rejection passed.",
+    "Cache degradation, limiter recovery, database outage, durable restart, signed recovery admission, interrupted import, rejection of an oversized role snapshot, restored lifecycle/audit/logout history, sealed restore inspection, read-only role review, separately approved token and session/code invalidations with rollback and retry, and same-name replacement rejection passed.",
   );
 }
 

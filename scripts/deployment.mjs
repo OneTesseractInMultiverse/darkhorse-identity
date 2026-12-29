@@ -5,7 +5,10 @@ import {
   reviewRestoredRoles,
   restoreQuarantinedArchive,
 } from "./lib/deployment-recovery-restore.mjs";
-import { invalidateTokens } from "./lib/deployment-token-invalidation.mjs";
+import {
+  invalidateTokens,
+  invalidateSessionsAndCodes,
+} from "./lib/deployment-token-invalidation.mjs";
 import { setupStack, loadStack } from "./lib/deployment-state.mjs";
 import {
   beginRecovery,
@@ -26,35 +29,34 @@ import {
 import { run } from "./lib/command.mjs";
 import { interruption } from "./lib/process.mjs";
 process.chdir(resolve(import.meta.dirname, ".."));
+const recoveryReports = new Map([
+  ["recovery-inventory", inspectRecoveryInventory],
+  ["recovery-review-roles", reviewRestoredRoles],
+  ["recovery-invalidate-tokens", invalidateTokens],
+  ["recovery-invalidate-sessions-codes", invalidateSessionsAndCodes],
+]);
+
 async function main() {
   const [mode, name, ...args] = process.argv.slice(2);
+  const report = recoveryReports.get(mode);
+  const cancellable =
+    report || mode === "recovery-restore" || mode === "recovery-inspect";
   if (
-    [
-      "recovery-enroll",
-      "recovery-request",
-      "recovery-begin",
-      "recovery-restore",
-      "recovery-inspect",
-      "recovery-inventory",
-      "recovery-invalidate-tokens",
-      "recovery-review-roles",
-    ].includes(mode)
+    cancellable ||
+    ["recovery-enroll", "recovery-request", "recovery-begin"].includes(mode)
   ) {
     if (name !== undefined)
       throw new Error(
         "Select the stack and recovery input files via the environment.",
       );
     const selected = process.env.STACK ?? "local";
-    const signal = [
-      "recovery-restore",
-      "recovery-inspect",
-      "recovery-inventory",
-      "recovery-invalidate-tokens",
-      "recovery-review-roles",
-    ].includes(mode)
-      ? interruption().signal
-      : undefined;
-    await withStackOperation(selected, mode, async () => {
+    const signal = cancellable ? interruption().signal : undefined;
+    // Lock records allow at most 32 characters. Keep both classes visible.
+    const operation =
+      mode === "recovery-invalidate-sessions-codes"
+        ? "invalidate-sessions-codes"
+        : mode;
+    await withStackOperation(selected, operation, async () => {
       const stack = await loadStack(selected);
       if (mode === "recovery-enroll") {
         const status = await enrollRecovery(
@@ -79,21 +81,9 @@ async function main() {
           invalidationSignature: process.env.RECOVERY_INVALIDATION_SIGNATURE,
         };
         if (mode === "recovery-begin") await beginRecovery(stack, files);
-        else if (mode === "recovery-invalidate-tokens") {
-          const report = await invalidateTokens({ ...stack, signal }, files, {
-            signal,
-          });
-          console.log(JSON.stringify(report));
-        } else if (
-          mode === "recovery-review-roles" ||
-          mode === "recovery-inventory"
-        ) {
-          const read =
-            mode === "recovery-inventory"
-              ? inspectRecoveryInventory
-              : reviewRestoredRoles;
-          const report = await read({ ...stack, signal }, files, { signal });
-          console.log(JSON.stringify(report));
+        else if (report) {
+          const result = await report({ ...stack, signal }, files, { signal });
+          console.log(JSON.stringify(result));
         } else if (mode === "recovery-inspect") {
           const database = await inspectQuarantinedRestore(
             { ...stack, signal },

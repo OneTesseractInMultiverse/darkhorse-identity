@@ -366,13 +366,16 @@ export async function restoreQuarantinedArchive(
         throw new Error("Quarantine database identity changed during restore.");
       signal?.throwIfAborted();
       const identity = { ...admission, ...sealed };
-      // Create the empty external journal before the completion becomes
+      // Create both empty external journals before the completion becomes
       // visible. A missing journal cannot be reconstructed from the archive.
-      await createInvalidationJournal(
-        stack,
-        admission.operation,
-        restoreCompletionDigest(identity, observation),
-      );
+      const completion = restoreCompletionDigest(identity, observation);
+      for (const action of ["tokens", "sessions-codes"])
+        await createInvalidationJournal(
+          stack,
+          admission.operation,
+          completion,
+          action,
+        );
       signal?.throwIfAborted();
       await publishRestoreRecord(stack, identity, observation);
       return database;

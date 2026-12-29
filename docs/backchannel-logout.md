@@ -556,6 +556,7 @@ Darkhorse login, which has a different reference.
 | Account revoke-all or deactivation                                          | Existing credential epochs become invalid. Reactivation cannot restore them | Implemented: clients bound to the exact invalidated epoch                                                      |
 | Password credential revocation                                              | Sessions bound to that credential fail live checks                          | Implemented persistence invariant: exact credential and captured current epoch; authenticated workflow pending |
 | Access-token revocation or refresh-family revocation                        | Only the selected credential/family is invalidated                          | None. The browser session remains live                                                                         |
+| Quarantined session and code invalidation                                   | Revoke restored browser sessions and consume restored authorization codes   | None. Existing logout work is preserved and delivery workers stay offline                                      |
 
 Password recovery/change, broader administrator session controls, and expiry
 notifications need separate trigger integration. [Personal API keys](personal-api-keys.md)
@@ -570,8 +571,8 @@ support is not advertised until that work is complete.
 
 ## Upgrade, rollback and verification
 
-Stop application writers, back up PostgreSQL, apply migrations through `0044`, and reapply
-`deploy/grant-runtime.sql` as the schema owner before starting this version. It adds
+Stop application writers, back up PostgreSQL, apply migrations through `0045`, and reapply
+`deploy/grant-runtime.sql` as the schema owner before starting this version. Migration `0042` adds
 logout history, intent, delivery and audit tables, a sequence and supporting indexes.
 Migration `0043` adds account intents, the session-epoch paging index and an optional
 original destination ordering on child intents. Existing child records retain their
@@ -579,6 +580,8 @@ own ordering; destination configuration and pending work are preserved.
 Migration `0044` adds credential events, disposable credential queue roots, the
 credential/epoch cursor index and invoker-rights revocation triggers. It preserves
 existing sessions and registrations and does not reconstruct past revocations.
+Migration `0045` adds an audit table for [session and code invalidation](compose.md#invalidate-restored-browser-sessions-and-authorization-codes)
+without changing logout queues or delivery behavior.
 The runtime receives only the reviewed grants; destination history and audits are
 append-only. Existing registrations remain disabled until explicitly configured.
 Historical logouts are not backfilled. Migration `0016` remains the prerequisite

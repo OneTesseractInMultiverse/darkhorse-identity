@@ -86,9 +86,11 @@ refresh credentials. No positive authorization cache or read replica can accept
 revoked state. A check serialized before termination may finish first. This does
 not retract a response already in flight.
 
-Ending a session does not remove another application's cookie, retract an issued
-ID token or deliver a logout notification. Signed back-channel logout and its
-reliable delivery remain [issue #14](https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/14).
+Ending a session cannot directly remove another application's cookie or retract
+an issued ID token. Ordinary logout and owner termination queue
+[back-channel logout](backchannel-logout.md) for participating applications.
+[Quarantined session and code invalidation](compose.md#invalidate-restored-browser-sessions-and-authorization-codes)
+preserves existing logout work and creates no new notifications.
 
 The directory uses a `(principal_id, created_ms DESC, public_id DESC)` index and
 fetches at most 26 records to return 25 plus a continuation indicator. The cursor

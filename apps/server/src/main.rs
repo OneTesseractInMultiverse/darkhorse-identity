@@ -79,7 +79,7 @@ fn execute(
         Command::RecoveryBegin
         | Command::RecoveryVerify
         | Command::RecoveryReviewRoles
-        | Command::RecoveryVerifyInvalidation => None,
+        | Command::RecoveryVerifyInvalidation(_) => None,
         _ => darkhorse_adapters::recovery::serving_lease(command == Command::ServeManaged)?,
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()

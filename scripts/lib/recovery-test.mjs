@@ -7,7 +7,9 @@ import { run } from "./command.mjs";
 import { compose } from "./deployment-operations.mjs";
 import { assertNoRecoveryObjects } from "./recovery-test-restore.mjs";
 import { prepareRecoveryRoleReview } from "./recovery-test-roles.mjs";
-import { prepareRecoveryInvalidation } from "./recovery-test-tokens.mjs";
+import { prepareRecoveryInvalidation } from "./recovery-test-invalidation.mjs";
+import { qualifySessionCodes } from "./recovery-test-sessions-codes.mjs";
+import { qualifyTokens } from "./recovery-test-tokens.mjs";
 import {
   checkDamagedServingPermit,
   checkQuarantinedStarts,
@@ -449,8 +451,9 @@ export async function admitRecoveryFixture(
   const invalidation = prepareRecoveryInvalidation(stack, fixture, value, {
     inventory,
     checkReceipt,
-    invalidate: (files, execute) =>
-      inspectTarget("stack-recovery-invalidate-tokens", files, execute),
+    inspectTarget,
+    qualifyTokens,
+    qualifySessionCodes,
   });
   return {
     operation: value.operation,

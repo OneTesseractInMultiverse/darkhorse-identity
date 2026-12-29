@@ -97,8 +97,8 @@ pub async fn run(command: Command, auth_stdin: bool, locale: Locale) -> Result<O
             ))
         }
         Command::RecoveryReviewRoles => Ok(Output::record(crate::recovery::review_roles()?)),
-        Command::RecoveryVerifyInvalidation => {
-            Ok(Output::record(crate::recovery::verify_invalidation()?))
+        Command::RecoveryVerifyInvalidation(scope) => {
+            Ok(Output::record(crate::recovery::verify_invalidation(scope)?))
         }
         Command::Bootstrap { stdin: false } => {
             cancellation::run(run_bootstrap(false, locale)).await

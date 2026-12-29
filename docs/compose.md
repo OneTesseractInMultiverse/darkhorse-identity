@@ -149,7 +149,8 @@ After restoration, the fixture attempts `UPDATE` and `DELETE` against the nonemp
 
 Before taking a backup, designate a recovery administrator through your organization's
 independent identity-verification process. The holder of the enrolled Ed25519 key can
-authorize quarantine for one deployment and archive. Ordinary administrator passwords
+authorize quarantine for one deployment and archive, sign a scoped role review
+and separately approve each invalidation action. Ordinary administrator passwords
 and restored database roles confer no recovery authority. Protect the Docker host and
 the external recovery directory (`.local/stacks/<stack>/recovery/`) separately from
 the database and its backups.
@@ -339,6 +340,9 @@ credentials still work or whether any queued delivery is safe to send.
 
 New restores write version 4 records. Capture requires the supported table
 and primary-key layout, including the logout tables through migration 0044.
+The inventory excludes audit tables. Successful capture alone cannot establish
+that an archive includes the [0045 audit table](../crates/adapters/migrations/0045_recovery_invalidation_audit.sql)
+required for [session and code invalidation](#invalidate-restored-browser-sessions-and-authorization-codes).
 An older or incompatible archive can finish importing and still fail capture.
 A failure leaves the target quarantined without a completion record. Retain
 the target and the original proof for investigation. Existing version 1–3
@@ -441,6 +445,10 @@ and leaves the API and delivery workers offline.
 
 ### Invalidate restored access tokens and refresh families
 
+This action and [session and code invalidation](#invalidate-restored-browser-sessions-and-authorization-codes)
+can run in either order. Run one command at a time. Each requires its own
+signed approval and records its own progress.
+
 Keep the API and workers stopped. This operation irreversibly revokes every
 unrevoked opaque access token and refresh family in the **quarantine database**,
 including expired rows. It preserves the source database, archive, earlier
@@ -527,15 +535,95 @@ database identity or missing evidence require independent investigation.
 A host or cluster rollback can also roll back local evidence. Maintain external
 custody of recovery records and keep service closed if continuity is uncertain.
 
+### Invalidate restored browser sessions and authorization codes
+
+Keep the API and delivery workers offline. This action irreversibly revokes
+browser sessions and marks authorization codes consumed in the **quarantine database**,
+including expired rows. It preserves authorization requests, consents,
+access token and refresh family records, personal keys and existing logout work.
+It sends no logout notifications and cannot clear cookies held by relying parties.
+
+Use a fresh managed restore of a trusted, matching Percona PostgreSQL 18 archive
+that includes migration `0045`. Restore creates a separate journal for this
+action before publishing the completion record. An older restore without the
+journal or an archive without the audit table cannot use this command. Preserve
+the existing evidence. Never create missing markers or patch a sealed target.
+
+1. Run [inventory inspection](#inspect-the-recovery-inventory). Verify the
+   operation and archive digest against the original signed request. Retain the
+   completion digest independently. The inventory remains an import-time snapshot.
+2. Have the enrolled recovery administrator approve **both** browser sessions
+   and authorization codes. Prepare a new JSON file with exactly the fields
+   below. Copy the deployment, issuer, operation and archive digest from the
+   verified request and the completion digest from inspection. Replace the
+   example times with current integer Unix seconds. The validity window includes
+   issuance, excludes expiry and lasts at most 24 hours.
+3. Sign the exact UTF-8 bytes offline with the enrolled Ed25519 private key.
+   Deliver the file and the raw 64-byte detached signature over the trusted
+   recovery channel. A token approval cannot authorize this action or vice versa.
+
+```json
+{
+  "action": "darkhorse.recovery.invalidate-sessions-codes.v1",
+  "deployment": "<deployment UUID>",
+  "issuer": "https://identity.example.org",
+  "operation": "<operation UUID>",
+  "archive_sha256": "<64 lowercase hex characters>",
+  "completion_sha256": "<64 lowercase hex characters>",
+  "issued_at": 1800000000,
+  "expires_at": 1800003600
+}
+```
+
+Run one batch with the original quarantine proof and the new approval.
+
+```sh
+make --silent stack-recovery-invalidate-sessions-codes STACK=trial \
+  RECOVERY_REQUEST=/trusted/recovery/request.json \
+  RECOVERY_SIGNATURE=/trusted/recovery/request.sig \
+  RECOVERY_INVALIDATION_APPROVAL=/trusted/recovery/sessions-codes.json \
+  RECOVERY_INVALIDATION_SIGNATURE=/trusted/recovery/sessions-codes.sig
+```
+
+The launcher verifies the receipt, restore identity and approval under the
+stack lock. It uses the same temporary restricted login and database clock
+checks as [token invalidation](#invalidate-restored-access-tokens-and-refresh-families).
+Under the security-state lock, one transaction selects up to 100 unrevoked
+sessions and 100 unconsumed codes in digest order. It sets `revoked` on the
+selected sessions and `consumed` on the selected codes. These limits bound
+writes. Finding the remaining rows can require scanning more than 100 records.
+Each nonempty batch must append and verify one
+`recovery_invalidation_audit` row with the operation UUID, completion and
+approval digests, both change counts and database time. An audit failure rolls
+back both updates. The command closes the login and verifies the seal before
+reporting a result.
+
+Check the JSON result's `action`, `operation` and `completion_sha256` against
+the signed approval. If `status` is `pending`, repeat the same command with a
+current approval. If `status` is `complete`, retain the receipt for these two
+classes. The [token action](#invalidate-restored-access-tokens-and-refresh-families)
+has its own receipt. Preserve the private stack journal
+`session-code-invalidation-<operation>-<completion_sha256>`, its
+`sessions-started-<approval_sha256>` directory and the nested
+`sessions-complete-<approval_sha256>` directory once present. The two marker
+digests can differ if the administrator renews the approval.
+
+If the reply is lost, a batch may have committed. Check the stack lock and
+active processes before retrying this same action. An interrupted writer can
+resume only with the expected grants, a pending journal and valid proof.
+Renew an expired approval for the same restore. A retry skips rows already
+changed and adds no audit entry when no work remains. Keep the deployment
+offline if the seal or journal cannot be verified.
+
 ### Returning to service
 
-**Restored databases must remain quarantined after token invalidation.** A backup can predate a disabled account, a revoked client secret or a removed role. Restoring intact rows alone cannot establish who should have access today. Keep the original backup and its audit history intact.
+**Restored databases must remain quarantined even after both invalidation actions complete.** A backup can predate a disabled account, a revoked client secret or a removed role. Restoring intact rows alone cannot establish who should have access today. Keep the original backup and its audit history intact.
 
 Darkhorse’s recovery design requires forced reauthentication and credential replacement. Reopening a deployment will require the following steps.
 
 1. Use the enrolled independent recovery authority to enter quarantine before importing the archive. Keep the API, operator workflows and outbound notification workers offline during reconciliation.
 2. Reconcile account status, administrator eligibility, application and resource ownership, grants, callback URLs and logout destinations against independent current records. Keep unverified accounts and integrations disabled.
-3. Invalidate restored sessions, authorization requests and codes, opaque access and refresh tokens, personal API keys, password verifiers, client and resource secrets, and outstanding invitations or recovery links. Re-enroll verified users and integrations with fresh credentials. Coordinate session invalidation with relying parties that maintain their own cookies.
+3. Complete both invalidation actions. Separately invalidate restored authorization requests, personal API keys, password verifiers, client and resource secrets, and outstanding invitations or recovery links. Re-enroll verified users and integrations with fresh credentials. Coordinate session invalidation with relying parties that maintain their own cookies.
 4. Reconcile signing keys and their publication windows, rotate affected deployment credentials, and re-establish the limiter with its full recovery wait. Verify external objects and review queued notifications against current destinations before enabling delivery.
 5. Prove that a crash or retry at each stage leaves service closed, that pre-recovery credentials are denied, and that newly approved credentials receive only reconciled access. Record the recovery decision and its evidence outside the restored snapshot.
 

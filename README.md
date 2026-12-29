@@ -57,9 +57,10 @@ email changes, passkeys and delegated administration remain open.
 
 [Managed Compose recovery](docs/compose.md#backup-and-quarantined-restoration)
 supports a signed quarantine request, isolated restore, inspection and a
-read-only comparison of one user's authority in one application. A separate
-signed approval permits bounded revocation of restored access tokens and refresh
-families. Returning a restored database to service remains unsupported.
+read-only comparison of one user's authority in one application. Separate signed
+approvals permit batch invalidation of [browser sessions and authorization codes](docs/compose.md#invalidate-restored-browser-sessions-and-authorization-codes)
+and [access tokens and refresh families](docs/compose.md#invalidate-restored-access-tokens-and-refresh-families).
+Returning a restored database to service remains unsupported.
 
 ## Quick start
 

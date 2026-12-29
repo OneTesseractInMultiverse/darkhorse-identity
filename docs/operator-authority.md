@@ -41,10 +41,18 @@ or service connections.
 | `operator limiter inspect OPERATION_ID`                             | Operator journal read privileges                                                                                           | Read-only primary snapshot, no Redis dependency                                                                          |
 | `operator recovery begin`                                           | Ed25519 signature from the administrator pinned outside the database and backup                                            | Binding to deployment, issuer, operation and archive. Durable, retryable quarantine receipt                              |
 | `operator recovery verify`                                          | Original signed request and matching external quarantine receipt                                                           | Confirms durable quarantine for the selected archive before offline import                                               |
-| `operator recovery verify-invalidation`                             | Separate signed approval, matching quarantine receipt and current validity window                                          | Verifies approval only. The managed command binds it to the protected completion and controls the database writer.       |
+| `operator recovery verify-invalidation`                             | Signed approval for access tokens and refresh families, matching quarantine receipt and current validity window            | Verifies the token approval without changing the database                                                                |
+| `operator recovery verify-session-invalidation`                     | Signed approval for browser sessions and authorization codes, matching quarantine receipt and current validity window      | Verifies the session and code approval without changing the database                                                     |
 | `operator recovery review-roles`                                    | Independent signed complete approval and matching external quarantine receipt                                              | Compares one caller-supplied snapshot. The managed command authenticates the snapshot against the sealed restore record. |
 | `operator redis status`                                             | Cache and limiter diagnostic credentials                                                                                   | Reachability and configuration, no admission decision                                                                    |
 | `operator resource/scope/role/capability list`                      | Runtime database, active limiter and fresh current-administrator password                                                  | Explicit selection, primary shared fence and read audit before bounded metadata output                                   |
+
+The managed Compose commands for [tokens](compose.md#invalidate-restored-access-tokens-and-refresh-families)
+and [sessions and codes](compose.md#invalidate-restored-browser-sessions-and-authorization-codes)
+each select a specific verifier. Neither verifier accepts the other action's
+approval. The launcher checks the signed digest against the protected restore
+completion record, controls the temporary database writer and verifies the seal
+before reporting progress.
 
 Signing mutations record [durable intent and completion](signing-operations.md).
 Provider binding, revision checks, lifecycle audit, and receipt share the mutation

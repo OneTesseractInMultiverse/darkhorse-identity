@@ -1,9 +1,14 @@
 use super::*;
-use crate::recovery::{REQUEST_DENIED, invalidation::verify_at};
+use crate::recovery::{
+    InvalidationScope::{SessionsAndCodes, Tokens},
+    REQUEST_DENIED,
+    invalidation::verify_at,
+};
 use ring::digest::{SHA256, digest};
 use std::time::UNIX_EPOCH;
 
 const ACTION: &str = "darkhorse.recovery.invalidate-tokens.v1";
+const SESSION_ACTION: &str = "darkhorse.recovery.invalidate-sessions-codes.v1";
 const COMPLETION: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 fn approval() -> Value {
@@ -22,7 +27,54 @@ fn envelope(text: &str, key: &Ed25519KeyPair) -> Value {
 }
 
 fn check(f: &Fixture, wire: &Value) -> Result<Value, &'static str> {
-    verify_at(&f.control, ISSUER, wire.to_string().as_bytes())
+    verify_at(&f.control, ISSUER, Tokens, wire.to_string().as_bytes())
+}
+
+fn expected_record(approval: &Value, text: &str) -> Value {
+    json!({
+        "verified": true, "deployment": DEPLOYMENT, "issuer": ISSUER,
+        "operation": OPERATION, "archive_sha256": ARCHIVE, "completion_sha256": COMPLETION,
+        "issued_at": approval["issued_at"], "expires_at": approval["expires_at"],
+        "approval_sha256": crate::session_secret::hex(digest(&SHA256,text.as_bytes()).as_ref()),
+    })
+}
+
+#[test]
+fn session_invalidation_requires_a_separate_signature_for_the_same_restore() {
+    let f = Fixture::new();
+    let mut signed = approval();
+    let tokens = envelope(&format!("{signed}\n"), &f.key);
+    signed["action"] = json!(SESSION_ACTION);
+    let text = format!("{signed}\n");
+    let sessions = envelope(&text, &f.key);
+    let check_sessions = |wire: &Value| {
+        verify_at(
+            &f.control,
+            ISSUER,
+            SessionsAndCodes,
+            wire.to_string().as_bytes(),
+        )
+    };
+    assert_eq!(check_sessions(&sessions), Err(REQUEST_DENIED));
+    let admission = f.envelope(&request().to_string());
+    f.begin(&admission).unwrap();
+    assert_eq!(
+        check_sessions(&sessions).unwrap(),
+        expected_record(&signed, &text)
+    );
+    assert!(check(&f, &tokens).is_ok());
+    assert_eq!(check_sessions(&tokens), Err(REQUEST_DENIED));
+    assert_eq!(check(&f, &sessions), Err(REQUEST_DENIED));
+    let mut forged = sessions;
+    forged["signature"] = tokens["signature"].clone();
+    assert_eq!(check_sessions(&forged), Err(REQUEST_DENIED));
+    signed["expires_at"] = json!(UNIX_EPOCH.elapsed().unwrap().as_secs());
+    assert_eq!(
+        check_sessions(&envelope(&signed.to_string(), &f.key)),
+        Err(REQUEST_DENIED)
+    );
+    f.verify(&admission).unwrap();
+    assert!(f.serving().is_err());
 }
 
 #[test]
@@ -43,12 +95,7 @@ fn verification_confirms_exact_approval_bytes_without_consuming_or_releasing_the
         .control
         .join(format!("quarantine-{OPERATION}-{ARCHIVE}-{FINGERPRINT}"));
     let original = fs::metadata(&receipt).unwrap().ino();
-    let expected = json!({
-        "verified": true, "deployment": DEPLOYMENT, "issuer": ISSUER,
-        "operation": OPERATION, "archive_sha256": ARCHIVE, "completion_sha256": COMPLETION,
-        "issued_at": approval["issued_at"], "expires_at": approval["expires_at"],
-        "approval_sha256": crate::session_secret::hex(digest(&SHA256,text.as_bytes()).as_ref()),
-    });
+    let expected = expected_record(&approval, &text);
     assert_eq!(check(&f, &wire).unwrap(), expected);
     assert_eq!(check(&f, &wire).unwrap(), expected);
     wire["approval"] = json!(text.trim_end());
@@ -141,14 +188,14 @@ fn both_invalidation_envelope_and_signed_text_require_one_strict_bounded_object(
     let encoded = wire.to_string();
     let mut limit = encoded.clone();
     limit.push_str(&" ".repeat(16 * 1024 - limit.len()));
-    assert!(verify_at(&f.control, ISSUER, limit.as_bytes()).is_ok());
+    assert!(verify_at(&f.control, ISSUER, Tokens, limit.as_bytes()).is_ok());
     for malformed in [
         encoded.replacen('{', "{\"signature\":\"\",", 1),
         format!("{encoded} null"),
         format!("{limit} "),
     ] {
         assert_eq!(
-            verify_at(&f.control, ISSUER, malformed.as_bytes()),
+            verify_at(&f.control, ISSUER, Tokens, malformed.as_bytes()),
             Err(REQUEST_DENIED)
         );
     }

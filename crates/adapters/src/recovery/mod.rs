@@ -4,6 +4,7 @@ mod invalidation;
 mod proof;
 mod roles;
 
+pub use invalidation::InvalidationScope;
 pub(crate) use invalidation::verify_invalidation;
 pub(crate) use roles::review_roles;
 

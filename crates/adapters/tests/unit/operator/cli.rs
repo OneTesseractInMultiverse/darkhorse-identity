@@ -959,26 +959,35 @@ fn recovery_review_roles_accepts_detached_evidence_without_database_authenticati
 
 #[test]
 fn recovery_verify_invalidation_checks_only_a_detached_approval() {
+    use crate::recovery::InvalidationScope;
+
     let Plan::Display(help) = parse(&["operator", "recovery", "--help"]).unwrap() else {
         panic!("expected recovery help");
     };
-    assert!(!help.contains("verify-invalidation"));
-    let check = run(&[
-        "operator",
-        "recovery",
-        "verify-invalidation",
-        "--output",
-        "json",
-    ]);
-    assert_eq!(check.format, Format::Json);
-    assert!(!check.auth_stdin && !check.confirmed);
-    assert!(!super::super::command::requires_confirmation(
-        &check.command
-    ));
-    for other in ["begin", "verify", "review-roles"] {
-        assert_ne!(check.command, run(&["operator", "recovery", other]).command);
+    let sessions = "verify-session-invalidation";
+    for (name, scope) in [
+        ("verify-invalidation", InvalidationScope::Tokens),
+        (sessions, InvalidationScope::SessionsAndCodes),
+    ] {
+        assert!(!help.contains(name));
+        let check = run(&["operator", "recovery", name, "--output", "json"]);
+        assert_eq!(check.command, Command::RecoveryVerifyInvalidation(scope));
+        assert_eq!(check.format, Format::Json);
+        assert!(!check.auth_stdin && !check.confirmed);
+        assert!(!super::super::command::requires_confirmation(
+            &check.command
+        ));
+        for other in ["begin", "verify", "review-roles"] {
+            assert_ne!(check.command, run(&["operator", "recovery", other]).command);
+        }
+        for extra in ["--auth-stdin", "--stdin", "approval.json"] {
+            assert!(parse(&["operator", "recovery", name, extra]).is_err());
+        }
     }
-    for extra in ["--auth-stdin", "--stdin", "approval.json"] {
-        assert!(parse(&["operator", "recovery", "verify-invalidation", extra]).is_err());
-    }
+    let Plan::Display(help) =
+        parse(&["--locale", "es", "operator", "recovery", sessions, "--help"]).unwrap()
+    else {
+        panic!("expected session verification help");
+    };
+    assert!(help.contains("sesiones") && help.contains("autorización"));
 }

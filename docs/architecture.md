@@ -95,7 +95,7 @@ must prevent public access to the plain HTTP listener.
 | Personal API key               | Live user authority intersected with its issuance ceiling        | One application and selected resources                               |
 | Operator command               | Deployment credentials and command-specific checks               | See the [authority matrix](operator-authority.md)                    |
 | Database owner                 | Schema ownership                                                 | Trusted authority outside ordinary runtime restrictions              |
-| Compose recovery administrator | Independent signing key enrolled outside the database            | Signed quarantine admission and scoped offline review                |
+| Compose recovery administrator | Independent signing key enrolled outside the database            | Quarantine admission, scoped review and offline invalidation         |
 
 [Application ownership](registration.md) records a contact by principal ID.
 Reads reflect that principal's current email. Assigning ownership requires an
@@ -246,12 +246,16 @@ an independent signed decision. Even an exact match covers only the selected
 facts for that principal and application.
 
 [Token invalidation](compose.md#invalidate-restored-access-tokens-and-refresh-families)
-requires a separate signed decision bound to the completion digest. An external
-journal records intent before opening a restricted socket login and completion
-after verifying the database seal. Revocation flags and per-transition audit
-events share one PostgreSQL transaction. A retry selects only remaining rows.
-The API and delivery workers stay offline. Safe return to service remains
-unsupported.
+and [session and code invalidation](compose.md#invalidate-restored-browser-sessions-and-authorization-codes)
+each require their own signed action bound to the restore completion digest.
+Each action has an external journal. It records intent before the restricted
+socket login opens and completion after the database seal is verified.
+
+Each PostgreSQL transaction commits the changes and the required audit together.
+Token revocation records one event per transition. Session revocation and code
+consumption record one aggregate event per nonempty batch. A retry selects only
+remaining rows. The API and delivery workers stay offline. Safe return to service
+remains unsupported.
 
 ## Effects outside PostgreSQL
 

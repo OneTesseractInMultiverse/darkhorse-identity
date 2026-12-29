@@ -7,6 +7,7 @@ import {
   open,
   readFile,
   readdir,
+  rename,
   rm,
   symlink,
   writeFile,
@@ -62,10 +63,10 @@ if (args.includes("ps")) {
   if (scenario === "unsigned" || input.archive_sha256 !== record.archive_sha256) process.exit(1);
   fs.writeFileSync(process.env.ARCHIVE, "overwritten after verification");
   console.log(JSON.stringify({schema_version: 1, ok: true, data: {verified: true}}));
-} else if (args.includes("verify-invalidation")) {
+} else if (args.includes("verify-invalidation") || args.includes("verify-session-invalidation")) {
   const input=JSON.parse(fs.readFileSync(0));
   const {action,...approval}=JSON.parse(input.approval);
-  log({step:"approval"});
+  log({step:"approval", sessions:args.includes("verify-session-invalidation")});
   if(process.env.WIDEN)approval.expires_at+=60;
   const approval_sha256=crypto.createHash("sha256").update(input.approval).digest("hex");
   console.log(JSON.stringify({schema_version:1,ok:true,data:{verified:true,...approval,approval_sha256}}));
@@ -75,10 +76,10 @@ if (args.includes("ps")) {
   if (role === "postgres") {
     const sql = fs.readFileSync(0, "utf8");
     log({step: "admin", db, sql, args});
-    if (sql.includes("/* open token writer */")) {
+    if (sql.includes("/* open recovery writer */")) {
       log({step:"activate"});
       fs.writeFileSync(process.env.OPEN,"");
-    } else if (sql.includes("/* seal token writer */")) {
+    } else if (sql.includes("/* seal recovery writer */")) {
       log({step:"seal"});
       if (process.env.NO_SEAL) process.exit(1);
       fs.rmSync(process.env.OPEN,{force:true});
@@ -103,8 +104,9 @@ if (args.includes("ps")) {
     if (scenario === "unsealed" && sql.includes("REVOKE CONNECT ON DATABASE")) process.exit(3);
   } else if (args.includes("-qAt") && role === db) {
     const input = fs.readFileSync(0, "utf8");
-    if(input.includes("INSERT INTO public.token_audit")) {
-      log({step:"batch",args});
+    const sessions=input.includes("INSERT INTO public.recovery_invalidation_audit");
+    if(sessions || input.includes("INSERT INTO public.token_audit")) {
+      log({step:"batch",args,sessions});
       if(!fs.existsSync(process.env.OPEN))process.exit(1);
       if(process.env.DENIED){console.error("private rows");process.exit(3);}
       console.log(process.env.BATCH??"1|3|f");
@@ -540,14 +542,15 @@ async function invalidation(t) {
   const invalidationApproval = join(f.dir, "approval");
   const invalidationSignature = join(f.dir, "signed");
   await writeFile(invalidationSignature, Buffer.alloc(64, 3));
-  async function run(changes = {}) {
+  async function run(changes = {}, sessions = false) {
     await writeFile(
       invalidationApproval,
       JSON.stringify({ ...approval, ...changes }) + "\n",
     );
-    const { invalidateTokens } =
+    const { invalidateTokens, invalidateSessionsAndCodes } =
       await import("../../lib/deployment-token-invalidation.mjs");
-    return invalidateTokens(f.stack, {
+    const invalidate = sessions ? invalidateSessionsAndCodes : invalidateTokens;
+    return invalidate(f.stack, {
       ...f.paths,
       invalidationApproval,
       invalidationSignature,
@@ -557,7 +560,9 @@ async function invalidation(t) {
     (await f.calls())
       .map((c) => c.step)
       .filter((s) => ["activate", "batch", "seal"].includes(s));
-  return { ...f, env: f.stack.env, run, events, approval };
+  const runSessions = (changes = {}) =>
+    run({ action: sessionAction, ...changes }, true);
+  return { ...f, env: f.stack.env, run, runSessions, events, approval };
 }
 
 test("invalidation requires fresh proof for this completion before opening any writer", async (t) => {
@@ -666,7 +671,7 @@ test("opening the writer requires database time checks around the grant, closure
   const f = await invalidation(t);
   await f.run();
   const sql = (await f.calls())
-    .filter((c) => c.step === "admin" && c.sql.includes("token writer"))
+    .filter((c) => c.step === "admin" && c.sql.includes("recovery writer"))
     .map((c) => c.sql);
   assert.equal(sql.length, 2);
   const [before, after] = sql[0].split(" LOGIN;");
@@ -677,4 +682,152 @@ test("opening the writer requires database time checks around the grant, closure
   }
   assert.ok(after.indexOf("clock_timestamp") < after.indexOf("COMMIT;"));
   assert.doesNotMatch(sql[1], /clock_timestamp/);
+});
+
+const sessionAction = "darkhorse.recovery.invalidate-sessions-codes.v1";
+
+test("session and code approval cannot substitute for token approval in either direction", async (t) => {
+  const f = await invalidation(t);
+  await assert.rejects(f.run({ action: sessionAction }), /approval/i);
+  for (const changes of [
+    { action: f.approval.action },
+    { completion_sha256: "bb".repeat(32) },
+    { expires_at: 1 },
+    { expires_at: f.approval.issued_at + 86401 },
+  ])
+    await assert.rejects(f.runSessions(changes), /approval/i);
+  f.env.WIDEN = "1";
+  await assert.rejects(f.runSessions(), /approval/i);
+  assert.deepEqual(await f.events(), []);
+});
+
+test("session and code batches recover from ambiguous replies independently of tokens", async (t) => {
+  const f = await invalidation(t);
+  f.env.BATCH = "unexpected";
+  await assert.rejects(f.runSessions(), /batch.*unconfirmed/i);
+  f.env.BATCH = "0|100|t";
+  const receipt = {
+    schema_version: 1,
+    operation,
+    completion_sha256: f.approval.completion_sha256,
+    status: "pending",
+    action: sessionAction,
+  };
+  assert.deepEqual(await f.runSessions(), receipt);
+  f.env.BATCH = "0|1|f";
+  const complete = { ...receipt, status: "complete" };
+  assert.deepEqual(await f.runSessions(), complete);
+  assert.deepEqual(await f.runSessions(), complete);
+  await assert.rejects(f.runSessions({ expires_at: 1 }), /approval/i);
+  assert.deepEqual(
+    await f.events(),
+    Array(3).fill(["activate", "batch", "seal"]).flat(),
+  );
+  assert.equal((await f.run()).status, "complete");
+  const calls = await f.calls();
+  const batches = calls.filter((c) => c.step === "batch");
+  assert.deepEqual(
+    batches.map((c) => c.sessions),
+    [true, true, true, false],
+  );
+  assert.deepEqual(
+    calls.filter((c) => c.step === "approval").map((c) => c.sessions),
+    [true, true, true, true, true, false],
+  );
+  for (const { args } of batches) {
+    assert.equal(args[args.indexOf("-U") + 1], database);
+    assert.equal(args[args.indexOf("-d") + 1], database);
+    assert.ok(args.includes("65534:65534"));
+  }
+});
+
+test("session and code interruption requires reauthorization before resealing the writer", async (t) => {
+  const f = await invalidation(t);
+  f.env.NO_SEAL = "1";
+  await assert.rejects(f.runSessions(), /seal/i);
+  delete f.env.NO_SEAL;
+  await assert.rejects(f.inspect());
+  await assert.rejects(f.run(), /journal/i);
+  await assert.rejects(f.runSessions({ expires_at: 1 }), /approval/i);
+  assert.deepEqual(await f.events(), ["activate", "batch", "seal"]);
+  assert.equal(
+    (await f.runSessions({ issued_at: f.approval.issued_at + 1 })).status,
+    "complete",
+  );
+  assert.deepEqual(await f.events(), [
+    "activate",
+    "batch",
+    "seal",
+    "seal",
+    "activate",
+    "batch",
+    "seal",
+  ]);
+  assert.equal(await f.inspect(), database);
+});
+
+test("session and code journal cannot be reconstructed or replaced with completed token markers", async (t) => {
+  const f = await invalidation(t);
+  await f.run();
+  const names = await readdir(f.dir);
+  const journal = (prefix) =>
+    join(
+      f.dir,
+      names.find((name) => name.startsWith(prefix)),
+    );
+  const sessions = journal("session-code-invalidation-");
+  await rm(sessions, { recursive: true });
+  await assert.rejects(f.runSessions(), /journal/i);
+  await rename(journal("token-invalidation-"), sessions);
+  await assert.rejects(f.runSessions(), /journal/i);
+  assert.deepEqual(await f.events(), ["activate", "batch", "seal"]);
+});
+
+test("two pending actions close any interrupted login before opening a fresh scoped batch", async (t) => {
+  const f = await invalidation(t);
+  f.env.BATCH = "100|1|t";
+  assert.equal((await f.runSessions()).status, "pending");
+  f.env.NO_SEAL = "1";
+  await assert.rejects(f.run(), /seal/i);
+  delete f.env.NO_SEAL;
+  await assert.rejects(
+    f.runSessions({ action: f.approval.action }),
+    /approval/i,
+  );
+  assert.deepEqual(
+    await f.events(),
+    Array(2).fill(["activate", "batch", "seal"]).flat(),
+  );
+  f.env.BATCH = "0|0|f";
+  assert.equal((await f.runSessions()).status, "complete");
+  assert.deepEqual((await f.events()).slice(6), [
+    "seal",
+    "activate",
+    "batch",
+    "seal",
+  ]);
+  assert.equal((await f.run()).status, "complete");
+  const batches = (await f.calls()).filter((c) => c.step === "batch");
+  assert.deepEqual(
+    batches.map((c) => c.sessions),
+    [true, false, true, false],
+  );
+});
+
+test("session and code command names both actions and rejects positional proof", () => {
+  const result = spawnSync(
+    process.execPath,
+    [
+      fileURLToPath(new URL("../../deployment.mjs", import.meta.url)),
+      "recovery-invalidate-sessions-codes",
+      "unexpected",
+    ],
+    { encoding: "utf8", timeout: 5000 },
+  );
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(
+    result.stderr,
+    /Select the stack and recovery input files via the environment/,
+  );
 });

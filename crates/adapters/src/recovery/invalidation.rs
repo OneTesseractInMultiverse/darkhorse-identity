@@ -1,4 +1,4 @@
-//! Authenticate approval for the quarantined access tokens and refresh families.
+//! Authenticate one class of invalidation against the existing quarantine.
 //! The deployment tool must match the completion digest to the sealed restore.
 use super::{CONTROL_DIR, LockedRequest, REQUEST_DENIED, bounded, proof};
 use darkhorse_application::recovery::{Denied, require_current_approval};
@@ -6,6 +6,22 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{env, io::Read, path::Path, time::UNIX_EPOCH};
+
+/// The invoking command selects the expected scope independently of the signed input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidationScope {
+    Tokens,
+    SessionsAndCodes,
+}
+
+impl InvalidationScope {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Tokens => "darkhorse.recovery.invalidate-tokens.v1",
+            Self::SessionsAndCodes => "darkhorse.recovery.invalidate-sessions-codes.v1",
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,14 +43,20 @@ struct Approval {
     expires_at: u64,
 }
 
-pub(crate) fn verify_invalidation() -> Result<Value, &'static str> {
+pub(crate) fn verify_invalidation(scope: InvalidationScope) -> Result<Value, &'static str> {
     let issuer = env::var("DARKHORSE_PUBLIC_ORIGIN").map_err(|_| REQUEST_DENIED)?;
-    verify_at(Path::new(CONTROL_DIR), &issuer, std::io::stdin().lock())
+    verify_at(
+        Path::new(CONTROL_DIR),
+        &issuer,
+        scope,
+        std::io::stdin().lock(),
+    )
 }
 
 pub(super) fn verify_at(
     path: &Path,
     issuer: &str,
+    scope: InvalidationScope,
     input: impl Read,
 ) -> Result<Value, &'static str> {
     let bytes = bounded(input, proof::MAX_ENVELOPE).map_err(|_| REQUEST_DENIED)?;
@@ -42,7 +64,7 @@ pub(super) fn verify_at(
     let approval: Approval = proof::decode(wire.approval.as_bytes()).map_err(|_| REQUEST_DENIED)?;
     let request = LockedRequest::authenticate_at(path, issuer, |key, deployment| {
         proof::verify_signature(key, &wire.approval, &wire.signature)?;
-        if approval.action != "darkhorse.recovery.invalidate-tokens.v1"
+        if approval.action != scope.action()
             || approval.deployment != deployment
             || approval.issuer != issuer
             || !proof::canonical_digest(&approval.completion_sha256)

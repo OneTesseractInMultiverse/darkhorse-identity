@@ -1,5 +1,6 @@
 use super::{Command, Failure, Format, Invocation, tree::*};
 use crate::operator::signing::Operation;
+use crate::recovery::InvalidationScope;
 use darkhorse_domain::{AccountStatus, directory::AccountAction};
 pub(super) fn invocation(options: Options) -> Result<Invocation, Failure> {
     let command = match options.command {
@@ -59,7 +60,12 @@ fn operator(value: Operator) -> Result<Command, Failure> {
         Operator::Recovery(Recovery::Begin) => Command::RecoveryBegin,
         Operator::Recovery(Recovery::Verify) => Command::RecoveryVerify,
         Operator::Recovery(Recovery::ReviewRoles) => Command::RecoveryReviewRoles,
-        Operator::Recovery(Recovery::VerifyInvalidation) => Command::RecoveryVerifyInvalidation,
+        Operator::Recovery(Recovery::VerifyInvalidation) => {
+            Command::RecoveryVerifyInvalidation(InvalidationScope::Tokens)
+        }
+        Operator::Recovery(Recovery::VerifySessionInvalidation) => {
+            Command::RecoveryVerifyInvalidation(InvalidationScope::SessionsAndCodes)
+        }
         Operator::Resource(ResourceCatalog::List { application, query }) => catalog(
             darkhorse_domain::operator_catalog::Target::Resources(application),
             query,

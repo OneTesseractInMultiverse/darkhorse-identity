@@ -3,7 +3,7 @@ import { stopped } from "./deployment-operations.mjs";
 import { requireRestoreIsolation } from "./deployment-recovery-access.mjs";
 import {
   verifyRecoveryAdmission,
-  verifyTokenApproval,
+  verifyInvalidationApproval,
 } from "./deployment-recovery.mjs";
 import {
   readInvalidationIdentity,
@@ -12,6 +12,7 @@ import {
 } from "./deployment-restore-identity.mjs";
 import { verifyRestoreRecord } from "./deployment-restore-record.mjs";
 import { openInvalidationJournal } from "./deployment-invalidation-journal.mjs";
+import { sessionBatchSql } from "./deployment-session-batch.mjs";
 import { tokenBatchSql } from "./deployment-token-batch.mjs";
 
 // Never connect to the restored database as postgres. The host observes both
@@ -63,11 +64,11 @@ function writerSql({ database, owner, identity }, approval) {
 \\gset`
     : "";
   const command = opening
-    ? `/* open token writer */
+    ? `/* open recovery writer */
  GRANT ${owner} TO ${database} WITH ADMIN FALSE, INHERIT FALSE, SET TRUE;
  GRANT CONNECT ON DATABASE ${database} TO ${database};
  ALTER ROLE ${database} LOGIN;`
-    : `/* seal token writer */
+    : `/* seal recovery writer */
  ALTER ROLE ${database} NOLOGIN PASSWORD NULL;
  REVOKE ${owner} FROM ${database};
  REVOKE CONNECT ON DATABASE ${database} FROM ${database};`;
@@ -103,7 +104,7 @@ async function sealWriter(stack, target) {
       throw new Error();
   } catch {
     throw new Error(
-      "Cannot confirm token writer seal. Keep service offline and retry with fresh proof.",
+      "Cannot confirm recovery writer seal. Keep service offline and retry with fresh proof.",
     );
   }
 }
@@ -117,11 +118,11 @@ function hasRemaining(output) {
   return match[3] === "t";
 }
 
-async function runBatch(stack, target, approval, signal) {
-  const input = tokenBatchSql(target.database, target.identity, approval);
+async function runBatch(stack, target, approval, batchSql, signal) {
+  const input = batchSql(target.database, target.identity, approval);
   const now = Math.floor(Date.now() / 1000);
   if (now < approval.issued_at || now >= approval.expires_at)
-    throw new Error("Token invalidation approval expired.");
+    throw new Error("Invalidation approval expired.");
   signal?.throwIfAborted();
   try {
     await execute(stack, "postgres", writerSql(target, approval));
@@ -131,14 +132,14 @@ async function runBatch(stack, target, approval, signal) {
   } catch {
     // No psql diagnostics or raw output. A lost COMMIT response is ambiguous.
     throw new Error(
-      "Token invalidation batch outcome unconfirmed. Retry with the signed approval.",
+      "Invalidation batch outcome unconfirmed. Retry with the signed approval.",
     );
   } finally {
     await sealWriter(stack, target);
   }
 }
 
-async function authorize(stack, files, options) {
+async function authorize(scope, stack, files, options) {
   await stopped(stack);
   const admission = await verifyRecoveryAdmission(
     stack,
@@ -158,8 +159,9 @@ async function authorize(stack, files, options) {
     ...identity,
   });
   if (!inventory)
-    throw new Error("Token invalidation requires a captured inventory.");
-  const approval = await verifyTokenApproval(
+    throw new Error("Invalidation requires a captured inventory.");
+  const approval = await verifyInvalidationApproval(
+    scope,
     stack,
     files,
     admission,
@@ -170,9 +172,10 @@ async function authorize(stack, files, options) {
     stack,
     admission.operation,
     completion_sha256,
+    scope,
   );
   if (writerOpen && journal.status !== "pending")
-    throw new Error("Unexpected token writer without pending journal.");
+    throw new Error("Unexpected recovery writer without pending journal.");
   const target = { database, owner: "dh_restore_" + compact, identity };
   return {
     target,
@@ -185,8 +188,8 @@ async function authorize(stack, files, options) {
 }
 
 // The per-stack operation lock serializes all admission, inspection and write
-// steps. Revoked rows themselves are the restart cursor, even after a lost reply.
-export async function invalidateTokens(stack, files, options = {}) {
+// steps. Terminal rows themselves are the restart cursor, even after a lost reply.
+async function invalidate(scope, stack, files, options) {
   const signal = options.signal ?? stack.signal;
   const {
     target,
@@ -195,27 +198,38 @@ export async function invalidateTokens(stack, files, options = {}) {
     approval,
     operation,
     completion_sha256,
-  } = await authorize(stack, files, options);
+  } = await authorize(scope, stack, files, options);
   const report = {
     schema_version: 1,
     operation,
     completion_sha256,
     status: "complete",
+    ...(scope === "tokens" ? {} : { action: approval.action }),
   };
   if (writerOpen) await sealWriter(stack, target);
   signal?.throwIfAborted();
   if (journal.status === "complete") return report;
   if (journal.status === "ready") await journal.start(approval.approval_sha256);
-  const remaining = await runBatch(stack, target, approval, signal);
+  const batchSql = scope === "tokens" ? tokenBatchSql : sessionBatchSql;
+  const remaining = await runBatch(stack, target, approval, batchSql, signal);
   signal?.throwIfAborted();
   if (remaining) return { ...report, status: "pending" };
   const current = await openInvalidationJournal(
     stack,
     operation,
     completion_sha256,
+    scope,
   );
   if (current.status !== "pending")
     throw new Error("Missing invalidation intent.");
   await current.finish(approval.approval_sha256);
   return report;
+}
+
+export function invalidateTokens(stack, files, options = {}) {
+  return invalidate("tokens", stack, files, options);
+}
+
+export function invalidateSessionsAndCodes(stack, files, options = {}) {
+  return invalidate("sessions-codes", stack, files, options);
 }

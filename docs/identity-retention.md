@@ -151,6 +151,16 @@ It retains refresh members, earlier receipts and original expiry times. An
 interrupted batch may have committed. Retry under current approval to reconcile
 the remaining rows.
 
+[Session and code invalidation](compose.md#invalidate-restored-browser-sessions-and-authorization-codes)
+requires its own signed approval. It marks restored browser sessions revoked
+and authorization codes consumed, including expired rows. It preserves the rows,
+authorization requests, prior audit history, relying-party references and logout
+queues. No logout notifications are created. Migration [0045](../crates/adapters/migrations/0045_recovery_invalidation_audit.sql)
+retains one aggregate record for each nonempty batch. The record contains
+the operation UUID, completion and approval digests, both counts and database
+time. It contains no session handles, authorization codes or user identifiers.
+There is no automatic deletion policy for these records.
+
 Keep service quarantined until an independently trusted recovery administrator
 has reconciled current authority and invalidated restored credentials. The
 reopening design requires credential replacement and fresh authentication.

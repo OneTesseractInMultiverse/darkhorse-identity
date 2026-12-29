@@ -9,6 +9,7 @@ export async function verifyDatabaseAuthority(docker, database, command, port) {
   const fixture = await prepare(docker, database, command, port);
   const grants = await readFile("deploy/grant-runtime.sql", "utf8");
   await verifyGrants(fixture, grants);
+  await verifyRecoveryAudit(fixture.sql);
   await verifyAudit(fixture, grants);
   await verifyCredentialLogout(fixture, grants);
   await verifyTopology(fixture, grants);
@@ -140,7 +141,7 @@ GRANT CONNECT ON DATABASE darkhorse_authority TO darkhorse_runtime,darkhorse_own
     ).stdout,
   ).data;
   assert.equal(absent.recorded_outcome, "absent");
-  assert.equal(inspected.steps.length, 44);
+  assert.equal(inspected.steps.length, 45);
   assert.ok(
     inspected.steps.every(
       (v) => v.completed_ms !== null && !v.already_applied && v.current_matches,
@@ -213,6 +214,14 @@ GRANT SELECT ON darkhorse_migration_v1.intents TO PUBLIC,darkhorse_runtime,darkh
     await sql("darkhorse_owner", grants);
     await sql("darkhorse_runtime", checks);
     for (const role of ["darkhorse_runtime", "darkhorse_operator"]) {
+      const access = await sql(
+        role,
+        `SELECT
+        has_table_privilege('recovery_invalidation_audit','SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
+        OR has_any_column_privilege('recovery_invalidation_audit','SELECT,INSERT,UPDATE')
+        OR has_sequence_privilege('recovery_invalidation_audit_id_seq','USAGE,SELECT,UPDATE')`,
+      );
+      assert.equal(access.stdout.trim(), "f");
       assert.notEqual(
         (await sql(role, "SELECT * FROM darkhorse_migration_v1.intents", true))
           .code,
@@ -370,4 +379,36 @@ ALTER TABLE profile_audit RENAME TO missing_profile_audit;`,
   );
   assert.notEqual(denied.code, 0);
   assert.match(denied.stderr, /permission denied/);
+}
+
+async function verifyRecoveryAudit(sql) {
+  await sql(
+    "darkhorse_owner",
+    `
+BEGIN;
+DO $probe$
+DECLARE receipt bigint;
+BEGIN
+  INSERT INTO recovery_invalidation_audit
+    (operation, completion_sha256, approval_sha256, sessions, codes, occurred_ms)
+  VALUES (gen_random_uuid(), sha256('completion'), sha256('approval'), 100, 0, 1)
+  RETURNING id INTO STRICT receipt;
+  BEGIN
+    UPDATE recovery_invalidation_audit SET codes = 1 WHERE id = receipt;
+    RAISE EXCEPTION 'editable recovery receipt';
+  EXCEPTION WHEN check_violation THEN NULL; END;
+  BEGIN
+    DELETE FROM recovery_invalidation_audit WHERE id = receipt;
+    RAISE EXCEPTION 'deletable recovery receipt';
+  EXCEPTION WHEN check_violation THEN NULL; END;
+  BEGIN
+    INSERT INTO recovery_invalidation_audit
+      (operation, completion_sha256, approval_sha256, sessions, codes, occurred_ms)
+    VALUES (gen_random_uuid(), sha256('completion'), sha256('approval'), 0, 0, 1);
+    RAISE EXCEPTION 'empty recovery receipt';
+  EXCEPTION WHEN check_violation THEN NULL; END;
+END $probe$;
+ROLLBACK;
+`,
+  );
 }

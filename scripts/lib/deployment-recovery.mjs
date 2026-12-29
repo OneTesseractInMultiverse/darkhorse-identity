@@ -402,7 +402,8 @@ export async function reviewRoleEvidence(
 
 // Keep the signed artifact separate from both the restore request and role
 // decisions. Compare the exact bytes independently of the verifier's output.
-export async function verifyTokenApproval(
+export async function verifyInvalidationApproval(
+  scope,
   stack,
   { invalidationApproval, invalidationSignature },
   admission,
@@ -411,7 +412,8 @@ export async function verifyTokenApproval(
 ) {
   const bytes = await smallFile(invalidationApproval, 12288);
   const signature = await smallFile(invalidationSignature, 64);
-  const denied = new Error("Token invalidation approval denied.");
+  const denied = new Error("Invalidation approval denied.");
+  if (scope !== "tokens" && scope !== "sessions-codes") throw denied;
   if (signature.length !== 64) throw denied;
   let approval, signed;
   try {
@@ -421,7 +423,7 @@ export async function verifyTokenApproval(
     throw denied;
   }
   if (
-    signed?.action !== "darkhorse.recovery.invalidate-tokens.v1" ||
+    signed?.action !== `darkhorse.recovery.invalidate-${scope}.v1` ||
     Object.keys(signed).length !== 8
   )
     throw denied;
@@ -432,7 +434,7 @@ export async function verifyTokenApproval(
   if (Buffer.byteLength(input) > 16384) throw denied;
   const data = await nativeVerification(
     stack,
-    "verify-invalidation",
+    scope === "tokens" ? "verify-invalidation" : "verify-session-invalidation",
     input,
     options,
   );
@@ -466,5 +468,12 @@ export async function verifyTokenApproval(
     approval_sha256 !== createHash("sha256").update(bytes).digest("hex")
   )
     throw denied;
-  return { issued_at, expires_at, approval_sha256 };
+  return {
+    issued_at,
+    expires_at,
+    approval_sha256,
+    operation: admission.operation,
+    completion_sha256: completion,
+    action: signed.action,
+  };
 }

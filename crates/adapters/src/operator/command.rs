@@ -10,7 +10,7 @@ pub enum Command {
     RecoveryBegin,
     RecoveryVerify,
     RecoveryReviewRoles,
-    RecoveryVerifyInvalidation,
+    RecoveryVerifyInvalidation(crate::recovery::InvalidationScope),
     Migrate,
     MigrationInspect(OperationId),
     RedisStatus,
@@ -73,7 +73,7 @@ pub fn requires_confirmation(command: &Command) -> bool {
             | Command::ServeManaged
             | Command::RecoveryVerify
             | Command::RecoveryReviewRoles
-            | Command::RecoveryVerifyInvalidation
+            | Command::RecoveryVerifyInvalidation(_)
             | Command::MigrationInspect(_)
             | Command::Account(_)
             | Command::Accounts(_)
