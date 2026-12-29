@@ -138,13 +138,34 @@ throughput guarantee, and cleanup capacity/lag monitoring remains qualification 
 test-postgres` exercises real rotation, replay, rollback, expiry, lock waits,
 permission changes, family bounds and concurrent cleanup. `make test-browser`
 verifies the HTTPS registration/code/refresh flow, narrowed UserInfo, purpose
-isolation, lost response and revocation using a confidential reference client.
+isolation and revocation using a confidential reference client.
+
+The browser fixture also kills and restarts the provider twice against the
+same disposable PostgreSQL database, limiter and HTTPS origin.
+
+1. A temporary trigger pauses the rotation audit after the transaction has
+   written the replacement credentials. The fixture observes that pause in
+   PostgreSQL before killing the process. Dropping the trigger waits for the
+   interrupted transaction to release its locks before the provider restarts.
+   The fixture then checks that the original token remains unconsumed and no
+   replacement or rotation audit survived.
+2. Only after confirming rollback in PostgreSQL does the fixture retry. It
+   discards the successful response body and kills the provider again. After
+   restart, the primary must show one committed rotation. The original access
+   token still works until replay of the consumed refresh token returns
+   `invalid_grant`. The fixture then checks family revocation, the replay audit
+   and UserInfo denial.
+
+Only the fixture has the database visibility to distinguish these outcomes.
+Clients with an uncertain result should start a new authorization flow.
 
 The functional implementation does not establish OIDC conformance, complete
 coverage, sustained performance or release readiness. [Issue #12](https://github.com/OneTesseractInMultiverse/darkhorse-identity/issues/12) retains those
-qualification items, including process restart during transactions, maintenance
-shutdown/failure injection and storage growth under sustained load. Existing
-shared token-route abuse controls and broader release work remain tracked separately.
+qualification items, including maintenance shutdown/failure injection and
+storage growth under sustained load. The restart checks cover two points in
+the provider lifecycle. Database crashes and failover remain untested by this
+fixture. Shared token-route abuse controls and broader release work remain
+tracked separately.
 
 Protocol basis: [OAuth refresh requests](https://www.rfc-editor.org/rfc/rfc6749.html#section-6),
 [refresh-token security](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.14),

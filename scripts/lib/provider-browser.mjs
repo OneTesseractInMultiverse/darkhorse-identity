@@ -108,6 +108,7 @@ export async function verifyProvider(
   ca,
   runSql,
   password,
+  { provider, signal },
 ) {
   const metadata = await call(page, "/.well-known/openid-configuration");
   assertApiJsonResponse("get", "/.well-known/openid-configuration", metadata);
@@ -435,6 +436,9 @@ export async function verifyProvider(
     call,
     keys: jwks.body.keys,
     assertApiJsonResponse,
+    runSql,
+    provider,
+    signal,
   });
   let returned;
   query.set("prompt", "consent");

@@ -20,6 +20,7 @@ import { createCleanupEventCollector } from "./lib/benchmark-cleanup-events.mjs"
 import { runBenchmarkCommand } from "./lib/benchmark-command.mjs";
 import { restrictBenchmarkDatabase } from "./lib/benchmark-database.mjs";
 import { startProcess } from "./lib/process.mjs";
+import { interruptProvider } from "./lib/refresh-restart-browser.mjs";
 import { seedSigning, verifyProvider } from "./lib/provider-browser.mjs";
 import { startDeployedLogoutReceiver } from "./lib/logout-jwks-browser-receiver.mjs";
 import { verifyDeployedJwks } from "./lib/logout-jwks-browser.mjs";
@@ -66,12 +67,14 @@ function https(origin, ca, path, options = {}) {
     req.end();
   });
 }
-async function ready(origin, ca) {
+async function ready(origin, ca, signal) {
   for (let attempt = 0; attempt < 100; attempt++) {
+    signal?.throwIfAborted();
     try {
-      if ((await https(origin, ca, "/health/live")).status === 200) return;
+      if ((await https(origin, ca, "/health/live", { signal })).status === 200)
+        return;
     } catch {}
-    await delay(100);
+    await delay(100, undefined, { signal });
   }
   throw new Error("Browser test server did not start.");
 }
@@ -202,36 +205,62 @@ export async function verifyBrowser(
     const collectCleanupEvent = cleanupMonitoring
       ? createCleanupEventCollector(cleanupEvents)
       : undefined;
-    server = startProcess({
-      command: executable,
-      args: [],
-      env: runtime,
-      stdout: channel?.accept,
-      stderr: collectCleanupEvent,
-    });
+    const launchServer = () =>
+      startProcess({
+        command: executable,
+        args: [],
+        env: runtime,
+        stdout: channel?.accept,
+        stderr: collectCleanupEvent,
+      });
+    server = launchServer();
     if (channel) void server.done.then(channel.close, channel.close);
     if (collectCleanupEvent)
       void server.done.then(
         collectCleanupEvent.flush,
         collectCleanupEvent.flush,
       );
-    await ready(origin, tls.ca);
-    await assert.rejects(https(origin, undefined, "/health/live"));
+    const verifyReady = async (probe = signal) => {
+      await ready(origin, tls.ca, probe);
+      await assert.rejects(https(origin, undefined, "/health/live"));
+    };
+    await verifyReady();
+    const provider = {
+      interrupt: async () => {
+        signal?.throwIfAborted();
+        await interruptProvider(server);
+        server = undefined;
+      },
+      start: async () => {
+        signal?.throwIfAborted();
+        assert.ok(!server, "A provider process is already registered.");
+        // Retain the original database, limiter, issuer, signing material and
+        // TLS proxy. Register the new child for teardown before probing it.
+        server = launchServer();
+        const timeout = AbortSignal.timeout(15000);
+        await verifyReady(
+          signal ? AbortSignal.any([signal, timeout]) : timeout,
+        );
+      },
+    };
     browser = await launchBrowser(directory);
-    const runSql = (statement) =>
-      docker([
-        "exec",
-        db.name,
-        "psql",
-        "-U",
-        "postgres",
-        "-d",
-        "browser_test",
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-c",
-        statement,
-      ]);
+    const runSql = (statement, options) =>
+      docker(
+        [
+          "exec",
+          db.name,
+          "psql",
+          "-U",
+          "postgres",
+          "-d",
+          "browser_test",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-c",
+          statement,
+        ],
+        options,
+      );
     if (fullBrowser) console.log(browserMarker("setup", "passed"));
     await exercise({
       signal,
@@ -251,6 +280,7 @@ export async function verifyBrowser(
           expectedExitCodes: [...new Set([0, expectedExitCode])],
         }),
       runSql,
+      ...(fullBrowser ? { provider } : {}),
       serverPid: server.pid,
       profileSnapshot: channel
         ? () => channel.request(() => server.signal("SIGUSR1"))
@@ -381,6 +411,7 @@ async function exerciseBrowser({
   principal,
   invoke,
   runSql,
+  provider,
 }) {
   const context = await browser.newContext();
   const page = await context.newPage();
@@ -412,6 +443,7 @@ async function exerciseBrowser({
       ca,
       runSql,
       password,
+      { provider, signal },
     );
     await verifyDeployedJwks({
       signal,

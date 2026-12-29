@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
+import { checkedResponse } from "./provider-disclosure.mjs";
+import { verifyRefreshRestarts } from "./refresh-restart-browser.mjs";
 import {
   exchange,
   refresh,
@@ -17,6 +19,9 @@ export async function verifyRefresh({
   call,
   keys,
   assertApiJsonResponse,
+  runSql,
+  provider,
+  signal,
 }) {
   const application = await call(page, "/api/admin/registration", {
     operation: "create_application",
@@ -159,23 +164,36 @@ export async function verifyRefresh({
     401,
   );
   const lost = await authorize();
-  assert.equal(
-    (
-      await refresh(
-        origin,
-        ca,
+  await verifyRefreshRestarts({
+    client,
+    runSql,
+    provider,
+    signal,
+    assertApiJsonResponse,
+    rotate: (discard) =>
+      checkedResponse(
+        refresh(
+          origin,
+          ca,
+          client,
+          secret,
+          lost.refresh_token,
+          undefined,
+          {},
+          discard,
+        ),
         client,
         secret,
         lost.refresh_token,
-        undefined,
-        {},
-        true,
-      )
-    ).status,
-    200,
-  );
-  assert.equal((await rotate(lost.refresh_token)).status, 400);
-  assert.equal((await userinfo(origin, ca, lost.access_token)).status, 401);
+      ),
+    profile: () =>
+      checkedResponse(
+        userinfo(origin, ca, lost.access_token),
+        client,
+        secret,
+        lost.access_token,
+      ),
+  });
   const revoked = await authorize();
   assert.equal(
     (
@@ -194,6 +212,6 @@ export async function verifyRefresh({
   assert.equal((await rotate(revoked.refresh_token)).status, 400);
   assert.equal((await userinfo(origin, ca, revoked.access_token)).status, 401);
   console.log(
-    "HTTPS refresh opt-in, rotation, purpose isolation, narrowed disclosure, replay, lost response and family revocation checks passed.",
+    "HTTPS refresh opt-in, rotation, purpose isolation, narrowed disclosure, interrupted rollback, lost response, provider restarts, replay and family revocation checks passed.",
   );
 }
